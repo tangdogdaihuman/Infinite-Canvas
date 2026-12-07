@@ -210,7 +210,7 @@ body.canvas-board-pan * { cursor:grabbing !important; user-select:none !importan
 .link-delete { position:absolute; width:22px; height:22px; border-radius:999px; display:flex; align-items:center; justify-content:center; transform:translate(-50%,-50%); color:#64748b; background:rgba(255,255,255,.94); border:1px solid #e2e8f0; box-shadow:0 8px 20px rgba(15,23,42,.12); opacity:0; pointer-events:none; transition:opacity .14s var(--ease), color .14s var(--ease), border-color .14s var(--ease), background .14s var(--ease); }
 .link-delete.visible,.link-delete.hover { opacity:1; pointer-events:auto; }
 .link-delete.hover { color:#dc2626; border-color:#fecaca; background:#fff5f5; }
-.node { position:absolute; min-width:220px; min-height:96px; border:1px solid var(--line); border-radius:22px; background:var(--card); box-shadow:0 16px 42px var(--shadow); overflow:visible; user-select:none; z-index:2; }
+.node { --node-border:1px; position:absolute; min-width:220px; min-height:96px; border:var(--node-border) solid var(--line); border-radius:22px; background:var(--card); box-shadow:0 16px 42px var(--shadow); overflow:visible; user-select:none; z-index:2; }
 .node::before { content:""; position:absolute; inset:0; border-radius:inherit; background:var(--card); pointer-events:none; z-index:-1; overflow:hidden; }
 .node.sized { display:flex; flex-direction:column; }
 .node.selected { outline:2px solid var(--strong); outline-offset:2px; }
@@ -771,12 +771,12 @@ input[type=range].canvas-range::-webkit-slider-runnable-track { height:3px; bord
 @keyframes spin { to { transform:rotate(360deg); } }
 /* 连接端口：固定在边缘中点的大热区（44px 向外 + 20px 向内 × 80% 高），鼠标进入时圆点（::after）二维吸附到鼠标位置（--dot-x/--dot-y 由 JS 设置） */
 .port { position:absolute; top:50%; width:64px; height:min(80%, 420px); min-height:44px; cursor:crosshair; transform:translateY(-50%); z-index:3; }
-.port::after { content:""; position:absolute; left:var(--dot-x, 20px); top:var(--dot-y, 50%); width:14px; height:14px; border-radius:50%; border:2px solid #fff; background:#111827; box-shadow:0 0 0 1px #94a3b8; transform:translate(-50%, -50%); transition:left .09s ease-out, top .09s ease-out, transform .14s var(--ease); }
-.port::before { content:"+"; position:absolute; left:var(--dot-x, 20px); top:var(--dot-y, 50%); width:14px; height:14px; transform:translate(-50%, -50%); color:#fff; font-size:11px; font-weight:700; line-height:14px; text-align:center; opacity:0; transition:left .09s ease-out, top .09s ease-out, opacity .14s ease; z-index:1; pointer-events:none; }
+.port::after { content:""; position:absolute; left:var(--port-center); top:50%; width:14px; height:14px; border-radius:50%; border:2px solid #fff; background:#111827; box-shadow:0 0 0 1px #94a3b8; transform:translate(-50%, -50%); transition:transform .14s var(--ease); }
+.port::before { content:"+"; position:absolute; left:var(--port-center); top:50%; width:14px; height:14px; transform:translate(-50%, -50%); color:#fff; font-size:11px; font-weight:700; line-height:14px; text-align:center; opacity:0; transition:opacity .14s ease; z-index:1; pointer-events:none; }
 .port:hover::before { opacity:1; }
 .port:hover::after { transform:translate(-50%, -50%) scale(1.25); }
-.port.in { left:-44px; }
-.port.out { right:-44px; }
+.port.in { left:calc(-44px - var(--node-border)); --port-center:44px; }
+.port.out { right:calc(-44px - var(--node-border)); --port-center:20px; }
 .node > .port { top:50%; }
 .ltxDirector-node > .port,
 .ltx-director-node > .port { top:50%; }

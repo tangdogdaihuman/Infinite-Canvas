@@ -3,11 +3,9 @@
 挂在 main.py 的 app.include_router(router, prefix="/api/tripo") 下，
 路径与旧实现逐一对应，签名保持不变（画布前端零改动）。
 """
-import httpx
 from fastapi import APIRouter, HTTPException
 
 from . import service, store
-from .config import tripo_base_url, tripo_error_detail, tripo_headers
 from .outputs import download_remote
 
 router = APIRouter()
@@ -63,18 +61,10 @@ async def tripo_tasks_archive(limit: int = 200):
 @router.post("/tasks/query")
 async def tripo_tasks_query(payload: dict):
     """批量查询上游任务状态：POST /tasks/list 的代理。"""
-    ids = payload.get("task_ids") or []
-    if not isinstance(ids, list) or not ids:
+    ids = payload.get("task_ids")
+    if not isinstance(ids, list):
         raise HTTPException(status_code=400, detail="缺少 task_ids 列表")
-    ids = [str(t).strip() for t in ids if str(t).strip()][:50]
-    async with httpx.AsyncClient(timeout=30) as client:
-        resp = await client.post(f"{tripo_base_url()}/tasks/list", headers=tripo_headers(), json={"task_ids": ids})
-    if resp.status_code != 200:
-        raise HTTPException(status_code=resp.status_code, detail=f"Tripo 批量查询失败：{tripo_error_detail(resp)}")
-    data = resp.json()
-    if data.get("code") != 0:
-        raise HTTPException(status_code=400, detail=f"Tripo 批量查询失败：{data.get('message') or data}")
-    tasks = data.get("data") or []
-    for t in tasks if isinstance(tasks, list) else []:
-        store.update(t.get("task_id"), status=t.get("status"), progress=t.get("progress"), credits=t.get("credits_consumed"))
-    return {"success": True, "tasks": tasks}
+    ids = list(dict.fromkeys(task_id.strip() for task_id in ids if isinstance(task_id, str) and task_id.strip()))[:50]
+    if not ids:
+        raise HTTPException(status_code=400, detail="缺少 task_ids 列表")
+    return {"success": True, "tasks": await service.query_tasks(ids)}

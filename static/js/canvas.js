@@ -49,10 +49,13 @@ function canvasDisplayMediaUrl(url, name=''){
     const raw = canvasOriginalMediaUrl(url);
     return /^https?:\/\//i.test(raw) ? canvasProxiedMediaUrl(raw, name) : raw;
 }
+function isStoredCanvasMediaUrl(url){
+    return /^\/(?:output|assets|api\/storage-files)\//.test(url);
+}
 function canvasMediaPreviewUrl(url, size=512){
     const raw = canvasOriginalMediaUrl(url);
     if(!raw || raw.startsWith('data:') || raw.startsWith('blob:')) return raw;
-    if(!raw.startsWith('/output/') && !raw.startsWith('/assets/')) return canvasDisplayMediaUrl(raw);
+    if(!isStoredCanvasMediaUrl(raw)) return canvasDisplayMediaUrl(raw);
     if(!/\.(png|jpe?g|webp|gif|bmp|avif|tiff?|mp4|webm|mov|m4v|avi|mkv|flv)(\?|#|$)/i.test(raw)) return raw;
     const width = Math.max(64, Math.min(2048, Math.round(Number(size) || 512)));
     return `/api/media-preview?w=${width}&url=${encodeURIComponent(raw)}`;
@@ -387,17 +390,24 @@ let canvasSortMode = (() => { try { return localStorage.getItem('canvasSortMode'
 const CANVAS_LIST_PROJECT_KEY = 'canvasListCurrentProjectId';
 const CANVAS_COLOR_OPTIONS = ['red','orange','amber','green','teal','blue','violet','pink','slate'];
 // 先绑定返回，避免编辑器后续初始化较慢时丢失来源项目。
-backToManagerBtn?.addEventListener('click', () => {
+backToManagerBtn?.addEventListener('click', async () => {
+    if((localCanvasDirty || savingCanvasNow) && !await saveCanvas()) return;
     window.location.href = canvasListUrlForProject(canvas?.project || requestedCanvasListProject() || rememberedCanvasListProject());
 });
 let localCanvasDirty = false;
-let savingCanvasNow = false;
+let savingCanvasNow = null;
 let saveCanvasAgain = false;
 let applyingRemoteCanvas = false;
 let remoteSyncTimer = null;
 let remoteSyncInterval = null;
 let remoteSyncBusy = false;
 let lastCanvasUpdatedAt = 0;
+let lastSavedCanvas = {};
+window.addEventListener('beforeunload', event => {
+    if(!localCanvasDirty) return;
+    event.preventDefault();
+    event.returnValue = true;
+});
 let models = {gpt:'gpt-image-2', nano:'nano-banana-pro'};
 let imageModels = ['gpt-image-2', 'nano-banana-pro'];
 let chatModels = ['gpt-4o-mini'];
@@ -1426,6 +1436,7 @@ function scheduleSave(){
     localCanvasDirty = true;
     setStatus('Saving...');
     clearTimeout(saveTimer);
+    saveTimer = null;
     if(savingCanvasNow){
         saveCanvasAgain = true;
         return;
@@ -1473,20 +1484,39 @@ function serializableCanvasNode(node){
 function serializableCanvasNodes(list=nodes){
     return (list || []).map(serializableCanvasNode);
 }
-async function saveCanvas(){
-    if(!canvas || applyingRemoteCanvas) return;
+function mergeCanvasConflict(remote){
+    const {mergeItems, mergeLogs} = window.CanvasSync;
+    const nodeValue = node => node ? serializableCanvasNode(node) : undefined;
+    nodes = mergeItems(lastSavedCanvas.nodes || [], nodes, remote.nodes || [], node => node.id, undefined, nodeValue);
+    connections = mergeItems(lastSavedCanvas.connections || [], connections, remote.connections || [], connection => connection.id || `${connection.from}->${connection.to}`);
+    canvas.logs = mergeLogs(lastSavedCanvas.logs || [], canvas.logs || [], remote.logs || []);
+    if(canvas.title === lastSavedCanvas.title) canvas.title = remote.title;
+    if(canvas.icon === lastSavedCanvas.icon) canvas.icon = remote.icon;
+    lastSavedCanvas = remote;
+    lastCanvasUpdatedAt = Number(remote.updated_at);
+    selected = new Set([...selected].filter(id => nodes.some(node => node.id === id)));
+    if(currentCanvasTitle) currentCanvasTitle.textContent = canvas.title || tr('canvas.untitled');
+    render();
+}
+function saveCanvas(){
+    clearTimeout(saveTimer);
+    saveTimer = null;
+    if(!canvas || applyingRemoteCanvas) return Promise.resolve(false);
+    localCanvasDirty = true;
     if(savingCanvasNow){
         saveCanvasAgain = true;
-        return;
+        return savingCanvasNow;
     }
-    sanitizeConnections();
-    savingCanvasNow = true;
-    saveCanvasAgain = false;
+    savingCanvasNow = flushCanvasSaves().finally(() => { savingCanvasNow = null; });
+    return savingCanvasNow;
+}
+async function flushCanvasSaves(){
+    let conflicts = 0;
     try {
-        const res = await fetch(`/api/canvases/${canvas.id}`, {
-            method:'PUT',
-            headers:{'Content-Type':'application/json'},
-            body:JSON.stringify({
+        do {
+            saveCanvasAgain = false;
+            sanitizeConnections();
+            const payload = {
                 title:canvas.title,
                 icon:canvas.icon || '🧩',
                 nodes:serializableCanvasNodes(),
@@ -1495,42 +1525,37 @@ async function saveCanvas(){
                 logs:canvas.logs || [],
                 client_id:CLIENT_ID,
                 base_updated_at:Number(lastCanvasUpdatedAt || canvas.updated_at || 0)
-            })
-        });
-        if(res.status === 409){
-            const data = await res.json().catch(() => ({}));
-            const remote = data.detail?.canvas || data.canvas;
-            if(localCanvasDirty || saveCanvasAgain){
-                lastCanvasUpdatedAt = Number(data.detail?.updated_at || data.updated_at || remote?.updated_at || lastCanvasUpdatedAt || 0);
+            };
+            const res = await fetch(`/api/canvases/${canvas.id}`, {
+                method:'PUT',
+                headers:{'Content-Type':'application/json'},
+                body:JSON.stringify(payload)
+            });
+            if(res.status === 409){
+                const data = await res.json();
+                const remote = data.detail?.canvas || data.canvas;
+                if(Number(remote?.updated_at || 0) <= lastCanvasUpdatedAt || ++conflicts > 3){
+                    throw new Error('Canvas save conflict could not be resolved');
+                }
+                mergeCanvasConflict(remote);
                 saveCanvasAgain = true;
-                setStatus('Saving...');
-                return;
+                continue;
             }
-            if(remote) applyRemoteCanvasData(remote);
-            setStatus('Synced');
-            return;
-        }
-        if(!res.ok) throw new Error('save failed');
-        const data = await res.json().catch(() => ({}));
-        const localViewport = {...viewport};
-        if(data.canvas) canvas = {...canvas, ...data.canvas, viewport:localViewport};
-        viewport = localViewport;
-        canvas.updated_at = Number(canvas.updated_at || Date.now());
-        lastCanvasUpdatedAt = canvas.updated_at;
-        localCanvasDirty = Boolean(saveCanvasAgain);
+            if(!res.ok) throw new Error('save failed');
+            const data = await res.json();
+            lastSavedCanvas = data.canvas;
+            lastCanvasUpdatedAt = canvas.updated_at = Number(lastSavedCanvas.updated_at);
+            conflicts = 0;
+        } while(saveCanvasAgain);
+        localCanvasDirty = false;
         if(currentCanvasTime) currentCanvasTime.textContent = formatCanvasTime(canvas.updated_at);
         setStatus('Saved');
         loadCanvasList(false);
+        return true;
     } catch(e) {
         setStatus('Save failed');
         console.error(e);
-    } finally {
-        savingCanvasNow = false;
-        if(saveCanvasAgain && canvas && !applyingRemoteCanvas){
-            saveCanvasAgain = false;
-            localCanvasDirty = true;
-            setTimeout(saveCanvas, 0);
-        }
+        return false;
     }
 }
 
@@ -1651,7 +1676,7 @@ function compareCanvasRecords(a, b){
         const cmp = String(a.title || '').localeCompare(String(b.title || ''), 'zh-Hans-CN', {numeric:true, sensitivity:'base'});
         if(cmp !== 0) return cmp;
     }
-    return Number(b.updated_at || b.created_at || 0) - Number(a.updated_at || a.created_at || 0);
+    return Number(b.last_activity_at || b.updated_at || b.created_at || 0) - Number(a.last_activity_at || a.updated_at || a.created_at || 0);
 }
 function sortCanvasListByUpdated(){
     canvases.sort(compareCanvasRecords);
@@ -1943,6 +1968,8 @@ async function createCanvas(){
         }
         resetCascadeRuntimeState();
         canvas = data.canvas;
+        lastSavedCanvas = structuredClone(canvas);
+        lastCanvasUpdatedAt = Number(canvas.updated_at || 0);
         canvas.logs = canvas.logs || [];
         nodes = canvas.nodes || [];
         connections = canvas.connections || [];
@@ -2083,9 +2110,10 @@ async function openCanvas(id){
         const data = await res.json();
         resetCascadeRuntimeState();
         canvas = data.canvas;
+        lastSavedCanvas = structuredClone(canvas);
         rememberCanvasListProject(canvas.project || 'default');
         const touched = await touchCanvasOpened(canvas.id);
-        if(touched?.updated_at) canvas.updated_at = Number(touched.updated_at);
+        if(touched?.last_activity_at) canvas.last_activity_at = touched.last_activity_at;
         if((canvas.kind || 'classic') === 'smart'){
             openSmartCanvasPage(canvas.id);
             return;
@@ -2118,16 +2146,14 @@ async function openCanvas(id){
 }
 function applyRemoteCanvasData(remote){
     if(!remote || !canvas || remote.id !== canvas.id) return;
-    if(localCanvasDirty || saveTimer || savingCanvasNow || saveCanvasAgain){
-        clearTimeout(remoteSyncTimer);
-        remoteSyncTimer = setTimeout(syncRemoteCanvasNow, 1000);
-        return;
-    }
+    if(localCanvasDirty || savingCanvasNow) return;
+    if(dragNode || resizeNode || llmPaneDrag || knifeActive || tempLink) return;
     applyingRemoteCanvas = true;
     try {
         resetCascadeRuntimeState();
         const localViewport = localViewportForCanvas(canvas.id, viewport || remote.viewport || {x:0, y:0, scale:1});
         const localSelectedIds = new Set(selected);
+        lastSavedCanvas = structuredClone(remote);
         canvas = remote;
         canvas.logs = canvas.logs || [];
         nodes = canvas.nodes || [];
@@ -2165,7 +2191,7 @@ function canvasLocalAssetUrls(){
     const urls = new Set();
     const add = value => {
         const url = outputUrlValue(value);
-        if(url && (url.startsWith('/output/') || url.startsWith('/assets/'))) urls.add(url);
+        if(isStoredCanvasMediaUrl(url)) urls.add(url);
     };
     nodes.forEach(node => {
         if(node.url) add(node.url);
@@ -2200,13 +2226,13 @@ async function refreshMissingCanvasAssets(){
     }
 }
 async function syncRemoteCanvasNow(){
-    if(!canvas) return;
+    if(!canvas || localCanvasDirty || savingCanvasNow) return;
     try {
         const res = await fetch(`/api/canvases/${canvas.id}`);
         if(!res.ok) throw new Error(tr('canvas.openFailed'));
         const data = await res.json();
         const remote = data.canvas;
-        if(Number(remote?.updated_at || 0) >= Number(lastCanvasUpdatedAt || 0)){
+        if(Number(remote?.updated_at || 0) > lastCanvasUpdatedAt){
             applyRemoteCanvasData(remote);
         }
     } catch(e) {
@@ -2215,7 +2241,7 @@ async function syncRemoteCanvasNow(){
     }
 }
 async function checkRemoteCanvasVersion(){
-    if(!canvas || applyingRemoteCanvas || remoteSyncBusy) return;
+    if(!canvas || applyingRemoteCanvas || remoteSyncBusy || localCanvasDirty || savingCanvasNow) return;
     if(document.hidden) return;
     remoteSyncBusy = true;
     try {
@@ -2237,6 +2263,8 @@ function startCanvasRemotePolling(){
     remoteSyncInterval = setInterval(checkRemoteCanvasVersion, 2500);
 }
 function stopCanvasRemotePolling(){
+    clearTimeout(remoteSyncTimer);
+    remoteSyncTimer = null;
     if(remoteSyncInterval){
         clearInterval(remoteSyncInterval);
         remoteSyncInterval = null;
@@ -2248,16 +2276,13 @@ function handleCanvasUpdatedMessage(data){
     if(data.canvas_id !== canvas.id) return;
     const remoteUpdatedAt = Number(data.updated_at || 0);
     if(remoteUpdatedAt && remoteUpdatedAt <= Number(lastCanvasUpdatedAt || 0)) return;
-    clearTimeout(saveTimer);
-    saveTimer = null;
-    localCanvasDirty = false;
+    if(localCanvasDirty || savingCanvasNow) return;
     clearTimeout(remoteSyncTimer);
-    remoteSyncTimer = setTimeout(syncRemoteCanvasNow, savingCanvasNow ? 700 : 120);
+    remoteSyncTimer = setTimeout(syncRemoteCanvasNow, 120);
     setStatus('Syncing...');
 }
 async function returnToCanvasManager(){
-    clearTimeout(saveTimer);
-    if(canvas && localCanvasDirty) await saveCanvas();
+    if((localCanvasDirty || savingCanvasNow) && !await saveCanvas()) return;
     stopCanvasRemotePolling();
     canvas = null;
     nodes = [];
@@ -2597,6 +2622,59 @@ function addMidjourneyNode(point){
         apiProvider:resolveMidjourneyProviderId(''), mode:'imagine', size:'1:1', version:'6.1', speed:'relax',
         inputs:[], running:false, lastTaskId:'', lastAction:'', lastTaskStatus:'', lastImageCount:0, lastPrompt:'', mjModalTaskId:'', mjModalPrompt:''
     });
+}
+function addAngleNode(point){
+    const p = point || defaultPoint(140, 0);
+    return addNode({id:uid('angle'), type:'angle', x:p.x, y:p.y, inputs:[], ...CanvasAngle.defaults});
+}
+function renderAngleBody(node){
+    const wrap = document.createElement('div');
+    wrap.innerHTML = CanvasAngle.html(node) + cascadeBtnHtml(node) + retryBarHtml(node);
+    const sources = orderedSources(node, generatorSources(node));
+    const ref = imageRefsOnly(sources.flatMap(s => s.refs || []))[0];
+    CanvasAngle.bind(wrap, node, {ref, save:scheduleSave, undo:pushUndo, run:() => runCanvasGenerate(node.id)});
+    bindCascadeButtons(wrap, node.id);
+    return wrap;
+}
+async function runAngleNode(node, opts={}){
+    const ownerId = canvas?.id;
+    const currentNode = () => canvas?.id === ownerId && nodes.find(n => n.id === node.id);
+    const sources = orderedSources(node, generatorSources(node));
+    const ref = imageRefsOnly(sources.flatMap(s => s.refs || []))[0];
+    const text = CanvasAngle.prompt(node, sources.map(s => s.prompt).filter(Boolean).join('\n'));
+    const run = runSnapshot(node, text, ref ? [ref] : []);
+    const started = nowMs();
+    node.running = true;
+    node.runError = '';
+    refreshRunNodes(node);
+    try {
+        const outputs = await CanvasAngle.generate(node, ref, text, {
+            clientId:CLIENT_ID, comfyName:comfyNameForRef,
+            runLocal:payload => runQueuedComfyGenerate(payload, opts),
+            request:(url, init) => cascadeFetch(url, init, opts)
+        });
+        const current = currentNode();
+        if(!current) return;
+        node = current;
+        const out = outputForNode(node);
+        appendOutputImages(out, outputs, ref, outputs.map(() => ({run, runMs:nowMs()-started})));
+        mergeGeneratedOutputs(node, outputs, Boolean(opts.cascade));
+        addGenerationLog({run, outputs, runMs:nowMs()-started});
+        node.runStatus = 'done';
+    } catch(error){
+        const current = currentNode();
+        if(!current) return;
+        node = current;
+        if(isCascadeAbortError(error)) throw error;
+        node.runStatus = 'failed';
+        node.runError = error.message;
+        addGenerationLog({run, outputs:[], error:error.message, runMs:nowMs()-started});
+        if(opts.cascade) throw error;
+        showErrorModal(error.message);
+    } finally {
+        const current = currentNode();
+        if(current){ current.running = false; render(); scheduleSave(); }
+    }
 }
 function addMsGenNode(point){
     const p = point || defaultPoint(140, 0);
@@ -3294,19 +3372,11 @@ async function pollTripoTask(node, taskId){
     if(tripoPolls.has(key)) throw new Error(tr('canvas.tripoPolling'));
     tripoPolls.add(key);
     try {
-        while(true){
-            await new Promise(r => setTimeout(r, 2500));
-            /* 前端"停止等待"：服务端任务不受影响，仍会继续并消耗点数 */
-            if(node.tripoStopped){ const e = new Error(tr('smart.tripoStopToast')); e.code = 'stopped'; throw e; }
-            const data = await TripoAPI.queryTask(taskId);
-            const task = data.task || {};
+        return await TripoAPI.pollTask(taskId, task => {
             node.tripoTaskStatus = task.status || '';
             node.tripoProgress = Number(task.progress || 0);
             tripoUpdateProgressDom(node);
-            if(task.status === 'success') return task;
-            if(task.status === 'failed') throw new Error(task.error || task.message || tr('canvas.tripoFailed'));
-            if(task.status === 'cancelled') throw new Error(tr('canvas.tripoCancelled'));
-        }
+        }, 2500, () => node.tripoStopped);
     } finally {
         tripoPolls.delete(key);
     }
@@ -3746,8 +3816,8 @@ function renderTripoBody(node){
     // 3D 预览
     if(result?.model){
         setTimeout(() => {
-            const container = nodesEl.querySelector(`.node[data-id="${node.id}"] .tripo-viewer`);
-            if(container) window.TripoUI?.mountViewer(container, result.model);
+            const container = wrap.querySelector('.tripo-viewer');
+            if(container?.isConnected) window.TripoUI?.mountViewer(container, result.model);
         }, 60);
     }
     /* 双击节点 → 放大预览（贴图/统计/线框/白膜/尺寸）；避开按钮等交互元素 */
@@ -3868,7 +3938,8 @@ function linkCreateOptions(state){
             return [
                 {type:'generator', label:tr('canvas.apiGenerate'), icon:'wand-sparkles'},
                 {type:'midjourney', label:'Midjourney', icon:'panel-top'},
-                {type:'msgen', label:tr('canvas.modelscopeGenerate'), icon:'cloud-lightning'},
+                {type:'angle', label:tr('nav.angle'), icon:'aperture'},
+            {type:'msgen', label:tr('canvas.modelscopeGenerate'), icon:'cloud-lightning'},
                 {type:'tripo', label:'Tripo 3D', icon:'box'},
                 {type:'comfy', label:tr('canvas.comfyGenerate'), icon:'workflow'},
                 {type:'rh', label:tr('canvas.rhGenerate'), icon:'workflow'},
@@ -3922,6 +3993,7 @@ function openGeneratorNodeMenu(nodeId, clientX, clientY){
         ...(CANVAS_IMAGE_OUTPUT_TYPES.includes(node.type) ? [
             {type:'generator', label:tr('canvas.apiGenerate'), icon:'wand-sparkles'},
             {type:'midjourney', label:'Midjourney', icon:'panel-top'},
+            {type:'angle', label:tr('nav.angle'), icon:'aperture'},
             {type:'msgen', label:tr('canvas.modelscopeGenerate'), icon:'cloud-lightning'},
             {type:'comfy', label:tr('canvas.comfyGenerate'), icon:'workflow'},
             {type:'minimax', label:'MiniMax H3', icon:'sparkles'},
@@ -4063,7 +4135,7 @@ function outputImageUrls(node){
     return (node?.images || []).filter(item => mediaKindForOutputItem(item) === 'image').map(outputUrlValue).filter(Boolean);
 }
 function outputDownloadableImageUrls(node){
-    return (node?.images || []).map(outputUrlValue).filter(url => url && !isMissingAssetUrl(url) && (url.startsWith('/output/') || url.startsWith('/assets/')));
+    return (node?.images || []).map(outputUrlValue).filter(url => isStoredCanvasMediaUrl(url) && !isMissingAssetUrl(url));
 }
 function groupImageItems(group){
     if(!group || group.type !== 'group') return [];
@@ -4247,6 +4319,7 @@ function createNodeByType(type, point){
     if(type === 'llm') return addLLMNode(point);
     if(type === 'generator') return addGeneratorNode(point);
     if(type === 'midjourney') return addMidjourneyNode(point);
+    if(type === 'angle') return addAngleNode(point);
     if(type === 'msgen') return addMsGenNode(point);
     if(type === 'tripo') return addTripoNode(point);
     if(type === 'video') return addVideoNode(point);
@@ -4265,6 +4338,7 @@ function menuAdd(type){
     if(type === 'llm') addLLMNode(menuPoint);
     if(type === 'generator') addGeneratorNode(menuPoint);
     if(type === 'midjourney') addMidjourneyNode(menuPoint);
+    if(type === 'angle') addAngleNode(menuPoint);
     if(type === 'msgen') addMsGenNode(menuPoint);
     if(type === 'tripo') addTripoNode(menuPoint);
     if(type === 'video') addVideoNode(menuPoint);
@@ -6792,10 +6866,10 @@ function renderNode(node){
         if(node.type === 'output') openOutputNodeMenu(node.id, e.clientX, e.clientY);
         else openGeneratorNodeMenu(node.id, e.clientX, e.clientY);
     };
-    const title = node.type === 'image' ? 'Image' : node.type === 'prompt' ? 'Prompt' : node.type === 'loop' ? tr('canvas.loopNode') : node.type === 'promptGroup' ? 'Prompts' : node.type === 'group' ? 'Group' : node.type === 'output' ? 'Output' : node.type === 'llm' ? 'LLM' : node.type === 'comfy' ? 'ComfyUI' : node.type === 'ltxDirector' ? tr('canvas.ltxDirector') : node.type === 'rh' ? 'RunningHub' : node.type === 'minimax' ? 'MiniMax H3' : node.type === 'midjourney' ? 'Midjourney' : node.type === 'msgen' ? tr('canvas.modelscopeGenerate') : node.type === 'tripo' ? 'Tripo 3D' : node.type === 'video' ? tr('canvas.videoGenerateNode') : tr('canvas.apiGenerate');
+    const title = node.type === 'image' ? 'Image' : node.type === 'prompt' ? 'Prompt' : node.type === 'loop' ? tr('canvas.loopNode') : node.type === 'promptGroup' ? 'Prompts' : node.type === 'group' ? 'Group' : node.type === 'output' ? 'Output' : node.type === 'llm' ? 'LLM' : node.type === 'comfy' ? 'ComfyUI' : node.type === 'ltxDirector' ? tr('canvas.ltxDirector') : node.type === 'rh' ? 'RunningHub' : node.type === 'minimax' ? 'MiniMax H3' : node.type === 'midjourney' ? 'Midjourney' : node.type === 'angle' ? tr('nav.angle') : node.type === 'msgen' ? tr('canvas.modelscopeGenerate') : node.type === 'tripo' ? 'Tripo 3D' : node.type === 'video' ? tr('canvas.videoGenerateNode') : tr('canvas.apiGenerate');
     const displayTitle = node.type === 'image' && node.url ? nodeTitleForMedia(node) : title;
     // 失败徽章只在一键运行模式中显示，单节点失败已通过 alert 提示
-    const showStatus = ['generator','midjourney','msgen','comfy','ltxDirector','llm','video','rh','minimax','tripo'].includes(node.type) && node.runStatus
+    const showStatus = ['generator','midjourney','angle','msgen','comfy','ltxDirector','llm','video','rh','minimax','tripo'].includes(node.type) && node.runStatus
         && (node.runStatus !== 'failed' || node._cascadeFailed);
     const statusHtml = showStatus ? (() => {
         const label = { queued:'排队中', running:'运行中', done:'完成', failed:'失败' }[node.runStatus] || '';
@@ -6975,6 +7049,7 @@ function renderNode(node){
     if(node.type === 'llm') body.appendChild(renderLLMBody(node));
     if(node.type === 'generator') body.appendChild(renderGeneratorBody(node));
     if(node.type === 'midjourney') body.appendChild(renderMidjourneyBody(node));
+    if(node.type === 'angle') body.appendChild(renderAngleBody(node));
     if(node.type === 'msgen') body.appendChild(renderMsGenBody(node));
     if(node.type === 'tripo') body.appendChild(renderTripoBody(node));
     if(node.type === 'video') body.appendChild(renderVideoBody(node));
@@ -7001,8 +7076,8 @@ function renderNode(node){
         if(e.button !== 0 || !isNodeDragSurface(e.target)) return;
         startNodeDrag(e, node);
     };
-    const canInput = ['generator','midjourney','comfy','ltxDirector','output','llm','msgen','video','rh','minimax','tripo'].includes(node.type) || (node.type === 'loop' && (node.imageInput || node.showPrompt));
-    const canOutput = ['image','prompt','loop','group','promptGroup','generator','midjourney','comfy','ltxDirector','llm','msgen','video','rh','minimax','tripo','output'].includes(node.type);
+    const canInput = ['generator','midjourney','comfy','ltxDirector','output','llm','angle','msgen','video','rh','minimax','tripo'].includes(node.type) || (node.type === 'loop' && (node.imageInput || node.showPrompt));
+    const canOutput = ['image','prompt','loop','group','promptGroup','generator','midjourney','comfy','ltxDirector','llm','angle','msgen','video','rh','minimax','tripo','output'].includes(node.type);
     if(canInput) el.insertAdjacentHTML('beforeend', `<div class="port in" title="${tr('canvas.connectHere')}"></div>`);
     if(canOutput) el.insertAdjacentHTML('beforeend', `<div class="port out" title="${tr('canvas.dragConnect')}"></div>`);
     el.insertAdjacentHTML('beforeend', `<div class="resize-handle" title="${tr('canvas.resize')}"></div>`);
@@ -7020,28 +7095,11 @@ function renderNode(node){
     };
     el.querySelector('.resize-handle').onmousedown = e => { if(e.button === 0 && !e.shiftKey) startNodeResize(e, node); };
     el.ondragstart = e => { e.preventDefault(); e.stopPropagation(); };
-    // 端口是一个固定在边缘中点的大热区：鼠标进入热区时可见圆点二维吸附到鼠标位置（--dot-x/--dot-y），
-    // 按下热区任意位置即可拖出连线，离开热区圆点回到边缘中点。
-    const bindPortMagnet = (port, kind) => {
-        if(!port) return;
-        port.addEventListener('mousemove', e => {
-            const r = port.getBoundingClientRect();
-            if(!r.width || !r.height) return;
-            const scaleX = r.width / (port.offsetWidth || 1) || 1;
-            const scaleY = r.height / (port.offsetHeight || 1) || 1;
-            const x = (e.clientX - r.left) / scaleX;
-            const y = (e.clientY - r.top) / scaleY;
-            port.style.setProperty('--dot-x', `${Math.max(10, Math.min((port.offsetWidth || 64) - 10, x))}px`);
-            port.style.setProperty('--dot-y', `${Math.max(10, Math.min((port.offsetHeight || 44) - 10, y))}px`);
-        });
-        port.addEventListener('mouseleave', () => {
-            port.style.removeProperty('--dot-x');
-            port.style.removeProperty('--dot-y');
-        });
-        port.onmousedown = e => { if(e.button === 0 && !e.shiftKey) startLink(e, node.id, kind); };
-    };
-    bindPortMagnet(el.querySelector('.port.out'), 'out');
-    bindPortMagnet(el.querySelector('.port.in'), 'in');
+    el.querySelectorAll('.port').forEach(port => {
+        port.onmousedown = e => {
+            if(e.button === 0 && !e.shiftKey) startLink(e, node.id, port.classList.contains('out') ? 'out' : 'in');
+        };
+    });
     return el;
 }
 function bindOutputWrap(wrap, node){
@@ -7205,6 +7263,7 @@ function defaultNodeSize(type){
     if(type === 'llm') return {w:420, h:590};
     if(type === 'generator') return {w:380, h:0};
     if(type === 'midjourney') return {w:380, h:0};
+    if(type === 'angle') return {w:310, h:0};
     if(type === 'msgen') return {w:380, h:0};
     if(type === 'tripo') return {w:400, h:0};
     if(type === 'video') return {w:400, h:0};
@@ -11338,7 +11397,7 @@ async function rhImportWorkflowJson(nodeId, file){
 async function rhUploadValueIfNeeded(value, node=null){
     const text = String(value || '').trim();
     if(!text) return '';
-    if(!/^https?:\/\//i.test(text) && !text.startsWith('/output/') && !text.startsWith('/assets/')) return text;
+    if(!/^https?:\/\//i.test(text) && !isStoredCanvasMediaUrl(text)) return text;
     const res = await fetch('/api/runninghub/upload-asset', {
         method:'POST',
         headers:{'Content-Type':'application/json'},
@@ -11719,9 +11778,9 @@ function updateComfyField(node, input, event){
     scheduleSave();
 }
 
-const CANVAS_GENERATOR_TYPES = ['generator','midjourney','msgen','comfy','ltxDirector','video','rh','minimax','tripo'];
-const CANVAS_IMAGE_OUTPUT_TYPES = ['generator','midjourney','msgen','comfy','ltxDirector','rh'];
-const CANVAS_MEDIA_OUTPUT_TYPES = ['generator','midjourney','msgen','comfy','ltxDirector','video','rh','minimax'];
+const CANVAS_GENERATOR_TYPES = ['generator','midjourney','angle','msgen','comfy','ltxDirector','video','rh','minimax','tripo'];
+const CANVAS_IMAGE_OUTPUT_TYPES = ['generator','midjourney','angle','msgen','comfy','ltxDirector','rh'];
+const CANVAS_MEDIA_OUTPUT_TYPES = ['generator','midjourney','angle','msgen','comfy','ltxDirector','video','rh','minimax'];
 function hasExplicitOutputConnection(nodeId){
     return connections.some(c => {
         if(c.from !== nodeId) return false;
@@ -11965,6 +12024,7 @@ function refreshGeneratorInputViews(){
         renderPromptPreview(el.querySelector('.prompt-list'), sources.filter(src => src.prompt && !src.refs?.length));
         if(gen.type === 'generator') renderImageInputList(el.querySelector('.input-list'), gen, imageInputs);
         if(gen.type === 'midjourney') renderImageInputList(el.querySelector('.mj-input-list'), gen, imageInputs);
+        if(gen.type === 'angle') CanvasAngle.updateSource(el, imageInputs[0]?.refs[0]);
         if(gen.type === 'msgen') renderImageInputList(el.querySelector('.ms-img-list'), gen, imageInputs);
         if(gen.type === 'tripo'){
             renderImageInputList(el.querySelector('.tripo-img-list'), gen, imageInputs, tr('canvas.tripoLinkedEmpty'));
@@ -13566,6 +13626,7 @@ function runCascadeNodeByType(node, opts={}){
     const runOpts = {cascade:true, ...opts};
     if(node.type === 'generator') return runGenerator(node.id, runOpts);
     if(node.type === 'midjourney') return runMidjourneyNode(node.id, runOpts);
+    if(node.type === 'angle') return runAngleNode(node, runOpts);
     if(node.type === 'msgen') return runMsGenNode(node.id, runOpts);
     if(node.type === 'tripo') return runTripoNode(node.id, runOpts);
     if(node.type === 'comfy') return runComfyNode(node.id, runOpts);
@@ -13607,7 +13668,7 @@ async function runLimitedCascadeRounds(rounds, limit, runner){
     return Promise.allSettled(workers);
 }
 function canvasRunTypes(){
-    return ['generator','midjourney','msgen','comfy','ltxDirector','llm','video','rh','minimax','tripo'];
+    return ['generator','midjourney','angle','msgen','comfy','ltxDirector','llm','video','rh','minimax','tripo'];
 }
 function canvasWorkflowEdges(){
     const runTypes = canvasRunTypes();
@@ -13847,6 +13908,7 @@ async function runOneCascadePass(order, options={}){
         try {
             if(node.type === 'generator') await runGenerator(id, {cascade:true, cascadeTargetId:targetId});
             else if(node.type === 'midjourney') await runMidjourneyNode(id, {cascade:true, cascadeTargetId:targetId});
+            else if(node.type === 'angle') await runAngleNode(node, {cascade:true, cascadeTargetId:targetId});
             else if(node.type === 'msgen') await runMsGenNode(id, {cascade:true, cascadeTargetId:targetId});
             else if(node.type === 'tripo') await runTripoNode(id, {cascade:true, cascadeTargetId:targetId});
             else if(node.type === 'comfy') await runComfyNode(id, {cascade:true, cascadeTargetId:targetId});
@@ -14032,6 +14094,7 @@ function runTaskLabel(run){
     if(run?.nodeType === 'ltxDirector') return tr('canvas.ltxDirector');
     if(run?.nodeType === 'generator') return node.model || 'API Image';
     if(run?.nodeType === 'video') return node.model || 'Video';
+    if(run?.nodeType === 'angle') return tr('nav.angle');
     if(run?.nodeType === 'msgen') return node.msCustomModel || node.msgenModel || 'Modelscope';
     if(run?.nodeType === 'tripo') return node.tripoModelVersion || 'Tripo 3D';
     return run?.nodeType || 'Generate';
@@ -14050,6 +14113,7 @@ function requestMetaFromResult(result={}){
 function runPlatformLabel(run){
     const node = run?.node || {};
     if(run?.nodeType === 'generator') return providerById(node.apiProvider || 'comfly')?.name || node.apiProvider || 'API';
+    if(run?.nodeType === 'angle') return node.angleEngine === 'cloud' ? 'ModelScope' : 'ComfyUI';
     if(run?.nodeType === 'msgen') return 'Modelscope';
     if(run?.nodeType === 'tripo') return 'Tripo 3D';
     if(run?.nodeType === 'video') return providerById(node.apiProvider || 'comfly')?.name || node.apiProvider || 'Video';
@@ -15910,8 +15974,7 @@ function onNodeResize(e){
 function startLink(e, originId, originKind){
     e.stopPropagation();
     originKind = originKind || 'out';
-    // 拖线起点取按下瞬间的鼠标位置（即吸附后的圆点位置），连上后永久线仍锚在节点边缘中点
-    const src = screenToWorld(e.clientX, e.clientY);
+    const src = portPoint(originId, originKind);
     const source = nodes.find(n => n.id === originId);
     tempLink = {from:originId, originKind, x1:src.x, y1:src.y, x2:src.x, y2:src.y};
     window.onmousemove = e2 => {
@@ -16242,10 +16305,9 @@ function updateGroupMembership(movedNodes){
 function portPoint(id, kind){
     const n = nodes.find(x => x.id === id);
     if(!n) return {x:0,y:0};  // 真正的孤儿连线（节点已删除）：renderLinks 会跳过它
-    // 连线锚点固定取节点边缘中点（几何计算），不读端口 DOM——端口 DOM 会在边缘热区内吸附鼠标，
-    // 如果按端口位置画线，已连好的线会跟着鼠标跳舞。
     const el = nodesEl.querySelector(`.node[data-id="${CSS.escape(id)}"]`);
-    const w = (el?.offsetWidth) || n.w || 260, h = (el?.offsetHeight) || n.h || 160;
+    const rect = el?.getBoundingClientRect();
+    const w = rect?.width / viewport.scale || n.w || 260, h = rect?.height / viewport.scale || n.h || 160;
     const nx = Number(n.x) || 0, ny = Number(n.y) || 0;
     return kind === 'out' ? {x:nx + w, y:ny + h / 2} : {x:nx, y:ny + h / 2};
 }

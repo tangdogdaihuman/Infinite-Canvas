@@ -72,11 +72,11 @@ const KIND_LABELS = {
 const TERMINAL = ['success','failed','cancelled','banned','expired','unknown'];
 const STATUS_LABELS = {queued:'排队中', running:'进行中', success:'已完成', failed:'失败', cancelled:'已取消', banned:'封禁', expired:'已过期', unknown:'未知'};
 
-const state = {tasks:[], loading:false, panel:null, btn:null, badge:null, inited:false};
+const state = {tasks:[], pendingUpdates:null, error:'', panel:null, btn:null, badge:null, inited:false};
 
 function taskTime(ts){
-    const t = new Date(Number(ts) || 0);
-    if(isNaN(t.getTime())) return '';
+    const t = new Date(Number(ts));
+    if(!ts || Number.isNaN(t.getTime())) return '';
     const pad = n => String(n).padStart(2, '0');
     return `${pad(t.getMonth() + 1)}-${pad(t.getDate())} ${pad(t.getHours())}:${pad(t.getMinutes())}`;
 }
@@ -84,17 +84,17 @@ function taskTime(ts){
 function renderBody(){
     const body = state.panel?.querySelector('.tripo-tasks-body');
     if(!body) return;
-    if(state.loading){
-        body.innerHTML = `<div class="tripo-tasks-empty">${esc(tl('smart.tripoTaskLoading', '加载中…'))}</div>`;
-        return;
-    }
+    renderSub();
     if(!state.tasks.length){
-        body.innerHTML = `<div class="tripo-tasks-empty">${esc(tl('smart.tripoTaskEmpty', '暂无任务记录'))}</div>`;
+        const text = state.pendingUpdates
+            ? tl('smart.tripoTaskLoading', '加载中…')
+            : state.error || tl('smart.tripoTaskEmpty', '暂无任务记录');
+        body.innerHTML = `<div class="tripo-tasks-empty">${esc(text)}</div>`;
         return;
     }
     body.innerHTML = state.tasks.map(t => {
         const status = t.status || 'queued';
-        const pct = Math.max(0, Math.min(100, Number(t.progress || 0)));
+        const pct = Math.max(0, Math.min(100, Number(t.progress) || 0));
         const label = KIND_LABELS[t.kind] || t.kind || '任务';
         const showBar = !TERMINAL.includes(status);
         const credits = Number(t.credits);
@@ -114,16 +114,19 @@ function renderBody(){
             </div>
         </div>`;
     }).join('');
-    renderSub();
 }
 
 function renderSub(){
     const sub = state.panel?.querySelector('.tripo-tasks-sub');
     if(!sub) return;
-    const total = state.tasks.reduce((sum, t) => sum + (Number(t.credits) > 0 ? Number(t.credits) : 0), 0);
-    sub.textContent = total > 0
+    const total = state.tasks.reduce((sum, t) => {
+        const credits = Number(t.credits);
+        return sum + (Number.isFinite(credits) && credits > 0 ? credits : 0);
+    }, 0);
+    const countText = total > 0
         ? `${state.tasks.length} 个任务 · 累计消耗 ${total} 点`
         : `${state.tasks.length} 个任务`;
+    sub.textContent = state.tasks.length && state.error ? `${countText} · ${state.error}` : countText;
 }
 
 function updateBadge(){
@@ -133,26 +136,50 @@ function updateBadge(){
     state.badge.textContent = count > 99 ? '99+' : String(count);
 }
 
+function applyProgress(task, data){
+    if(TERMINAL.includes(task.status) && data.status && !TERMINAL.includes(data.status)) return;
+    if(data.status) task.status = data.status;
+    if(data.progress != null) task.progress = data.progress;
+    if(data.credits != null) task.credits = data.credits;
+}
+
 async function fetchTasks(sync){
-    state.loading = true;
+    /* 保留请求期间到达的推送，避免较早的 HTTP 快照覆盖新进度。 */
+    const updates = new Map(state.pendingUpdates);
+    state.pendingUpdates = updates;
     renderBody();
+    let syncFailed = false;
     try {
         if(sync){
             const pending = state.tasks.filter(t => !TERMINAL.includes(t.status)).map(t => t.task_id).slice(0, 50);
             if(pending.length){
-                try { await fetch('/api/tripo/tasks/query', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({task_ids:pending})}); }
-                catch(e){ /* 上游同步失败不阻塞本地档案展示 */ }
+                try {
+                    const res = await fetch('/api/tripo/tasks/query', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({task_ids:pending})});
+                    syncFailed = !res.ok;
+                } catch(e){
+                    syncFailed = true;
+                }
             }
         }
         const res = await fetch('/api/tripo/tasks?limit=200');
-        const data = await res.json().catch(() => null);
-        state.tasks = (data && data.tasks) || [];
+        if(!res.ok) throw new Error(`HTTP ${res.status}`);
+        const data = await res.json();
+        if(!Array.isArray(data?.tasks)) throw new Error('Invalid task list');
+        if(state.pendingUpdates !== updates) return;
+        state.tasks = data.tasks;
+        for(const task of state.tasks){
+            const progress = updates.get(task.task_id);
+            if(progress) applyProgress(task, progress);
+        }
+        state.error = syncFailed ? 'Tripo 任务同步失败' : '';
     } catch(e){
-        state.tasks = [];
+        if(state.pendingUpdates === updates) state.error = '任务列表加载失败';
     } finally {
-        state.loading = false;
-        renderBody();
-        updateBadge();
+        if(state.pendingUpdates === updates){
+            state.pendingUpdates = null;
+            renderBody();
+            updateBadge();
+        }
     }
 }
 
@@ -205,10 +232,16 @@ function init(opts = {}){
     /* WS 进度实时刷新：更新缓存并按需重绘（抽屉开着才重绘列表，徽章总是更新） */
     window.addEventListener('tripo-task-progress', ev => {
         const d = ev.detail || {};
+        if(!d.task_id) return;
         const hit = state.tasks.find(t => t.task_id === d.task_id);
+        if(!hit && !state.pendingUpdates) fetchTasks(false);
+        if(state.pendingUpdates){
+            const previous = state.pendingUpdates.get(d.task_id) || {};
+            applyProgress(previous, d);
+            state.pendingUpdates.set(d.task_id, previous);
+        }
         if(!hit) return;
-        if(d.status) hit.status = d.status;
-        hit.progress = Number(d.progress || 0);
+        applyProgress(hit, d);
         updateBadge();
         if(state.panel.classList.contains('open')) renderBody();
     });

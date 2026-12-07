@@ -5,6 +5,7 @@
 """
 import json
 import os
+import tempfile
 import threading
 import time
 
@@ -13,6 +14,7 @@ from .config import DATA_DIR
 STORE_FILE = os.path.join(DATA_DIR, "tripo_tasks.json")
 _LOCK = threading.Lock()
 _MAX_RECORDS = 500
+TERMINAL_STATUSES = frozenset({"success", "failed", "cancelled", "banned", "expired", "unknown"})
 
 
 def _load():
@@ -28,12 +30,21 @@ def _load():
 
 
 def _save(records):
+    temp_path = None
     try:
-        os.makedirs(DATA_DIR, exist_ok=True)
-        with open(STORE_FILE, "w", encoding="utf-8") as f:
+        directory = os.path.dirname(STORE_FILE)
+        os.makedirs(directory, exist_ok=True)
+        with tempfile.NamedTemporaryFile(mode="w", dir=directory, encoding="utf-8", delete=False) as f:
+            temp_path = f.name
             json.dump(records, f, ensure_ascii=False, indent=1)
+        os.replace(temp_path, STORE_FILE)
     except Exception as e:
         print(f"保存 Tripo 任务档案失败: {e}")
+        if temp_path:
+            try:
+                os.unlink(temp_path)
+            except OSError:
+                pass
 
 
 def record(task_id: str, kind: str, params=None):
@@ -67,6 +78,8 @@ def update(task_id: str, status=None, progress=None, credits=None):
         records = _load()
         rec = records.get(task_id)
         if not rec:
+            return
+        if rec.get("status") in TERMINAL_STATUSES and status and status not in TERMINAL_STATUSES:
             return
         changed = False
         if status and rec.get("status") != status:

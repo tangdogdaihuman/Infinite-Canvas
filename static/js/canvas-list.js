@@ -404,7 +404,7 @@ function buildCard(c){
         <div class="ws-card-meta">
             <span class="ws-card-nodes">${(c.node_count != null ? c.node_count : 0)} ${L('节点','nodes')}</span>
             <span class="ws-card-meta-dot"></span>
-            <span class="ws-card-time">${formatCanvasTime(c.updated_at || c.created_at)}</span>
+            <span class="ws-card-time">${formatCanvasTime(c.last_activity_at || c.updated_at || c.created_at)}</span>
         </div>
         <div class="ws-card-delete-confirm">
             <div class="ws-card-delete-title">${L('移入回收站？','Move to trash?')}</div>

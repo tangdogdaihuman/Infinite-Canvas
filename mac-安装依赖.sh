@@ -1,37 +1,26 @@
 #!/bin/bash
-cd "$(dirname "$0")"
-echo "============================================"
-echo "   Installing dependencies (offline)"
-echo "============================================"
-echo ""
+cd "$(dirname "$0")" || exit 1
 
-# Check Python
-if ! command -v python3 &> /dev/null; then
-    echo "[ERROR] Python not found. Please install Python 3.10+"
+if ! python3 -c 'import sys; sys.exit(sys.version_info < (3, 10))' 2>/dev/null; then
+    echo "[ERROR] Please install Python 3.10+."
     echo "Download: https://www.python.org/downloads/"
-    read -p "Press Enter to exit..."
     exit 1
 fi
 
-python3 --version
-
-echo ""
-echo "[1/2] Checking pip..."
-python3 -m pip --version &> /dev/null
-if [ $? -ne 0 ]; then
-    echo "pip not found, bootstrapping..."
-    python3 -m ensurepip --upgrade
+if [ ! -x .venv/bin/python ] && ! python3 -m venv .venv; then
+    echo "[ERROR] Could not create the project Python environment."
+    exit 1
 fi
 
-echo "[2/2] Installing from local packages folder..."
-python3 -m pip install --no-index --find-links=packages -r requirements.txt
-
-if [ $? -ne 0 ]; then
+echo "Installing dependencies from the local packages folder..."
+if ! .venv/bin/python -m pip install --no-index --find-links=packages -r requirements.txt; then
     echo ""
     echo "[WARN] Offline install failed, trying online..."
-    python3 -m pip install -r requirements.txt
+    if ! .venv/bin/python -m pip install -r requirements.txt; then
+        echo "[ERROR] Dependency installation failed."
+        exit 1
+    fi
 fi
 
 echo ""
-echo "Done. Run './启动服务.sh' to start."
-read -p "Press Enter to exit..."
+echo "Done. Run 'bash mac-启动服务.sh' to start."

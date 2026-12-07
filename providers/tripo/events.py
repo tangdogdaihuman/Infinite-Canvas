@@ -21,11 +21,14 @@ def set_broadcaster(fn):
     _broadcaster = fn
 
 
-async def _broadcast(task_id, status, progress):
+async def _broadcast(task_id, status, progress, credits):
     if not _broadcaster:
         return
+    payload = {"task_id": task_id, "status": status, "progress": progress}
+    if credits is not None:
+        payload["credits"] = credits
     try:
-        await _broadcaster({"task_id": task_id, "status": status, "progress": progress})
+        await _broadcaster(payload)
     except Exception:
         pass
 
@@ -44,7 +47,6 @@ async def watch_task(task_id: str):
     try:
         while asyncio.get_event_loop().time() < deadline:
             await asyncio.sleep(_watch_interval_s)
-            status, progress = "", 0
             try:
                 async with httpx.AsyncClient(timeout=15) as client:
                     resp = await client.get(url, headers=headers)
@@ -55,12 +57,15 @@ async def watch_task(task_id: str):
                     continue
                 task = data.get("data") or {}
                 status = str(task.get("status") or "")
-                progress = task.get("progress") or 0
+                progress = task.get("progress")
+                credits = task.get("credits_consumed")
             except Exception:
                 continue
-            store.update(task_id, status=status, progress=progress, credits=task.get("credits_consumed"))
-            await _broadcast(task_id, status, progress)
-            if status in ("success", "failed", "cancelled", "banned", "expired", "unknown"):
+            if not status:
+                continue
+            store.update(task_id, status=status, progress=progress, credits=credits)
+            await _broadcast(task_id, status, progress, credits)
+            if status in store.TERMINAL_STATUSES:
                 return
     except Exception:
         pass

@@ -5,13 +5,14 @@ model_version、贴图版本白名单、P1 参数剔除）全部收口在这里�
 """
 import asyncio
 import base64
+import math
 
 import httpx
 from fastapi import HTTPException
 
 from . import capabilities as cap_registry
 from . import events, store
-from .client import submit_task
+from .client import request_tripo, response_data, submit_task
 from .config import (
     TRIPO_BOOL_PARAMS,
     TRIPO_DEFAULT_MODEL_VERSION,
@@ -22,48 +23,42 @@ from .config import (
     TRIPO_TASK_TYPES,
     TRIPO_TEXTURE_MODEL_VERSIONS,
     TRIPO_TEXTURE_QUALITIES,
-    tripo_base_url,
-    tripo_error_detail,
-    tripo_headers,
 )
 
 
 async def balance() -> dict:
     """查询账户余额（余额接口同时充当 key/地址连通性校验）。"""
     async with httpx.AsyncClient(timeout=30) as client:
-        resp = await client.get(f"{tripo_base_url()}/account/balance", headers=tripo_headers())
-    if resp.status_code != 200:
-        raise HTTPException(status_code=resp.status_code, detail=f"Tripo 余额查询失败：{tripo_error_detail(resp)}")
-    data = resp.json()
-    if data.get("code") not in (0, None):
-        raise HTTPException(status_code=400, detail=f"Tripo 余额查询失败：{data.get('message') or data}")
-    payload = data.get("data") if isinstance(data.get("data"), dict) else data
-    payload = payload or {}
+        resp = await request_tripo(client, "GET", "/account/balance")
+    payload = response_data(resp, "余额查询", allow_unwrapped=True)
     return {"success": True, "balance": payload.get("balance"), "frozen": payload.get("frozen"), "raw": payload}
 
 
 async def upload_image(payload: dict) -> dict:
     """上传图片（base64）→ file_token。"""
-    name = (payload.get("name") or "image.png").strip() or "image.png"
-    data_b64 = payload.get("data_base64") or ""
+    name = payload.get("name")
+    if name is not None and not isinstance(name, str):
+        raise HTTPException(status_code=400, detail="图片文件名格式不正确")
+    name = (name or "").strip() or "image.png"
+    data_b64 = payload.get("data_base64")
+    if data_b64 is None:
+        data_b64 = ""
+    elif not isinstance(data_b64, str):
+        raise HTTPException(status_code=400, detail="图片数据格式不正确")
     if data_b64.startswith("data:") and "," in data_b64:
         data_b64 = data_b64.split(",", 1)[1]
     try:
-        raw = base64.b64decode(data_b64)
-    except Exception:
-        raise HTTPException(status_code=400, detail="图片数据解码失败")
+        raw = base64.b64decode("".join(data_b64.split()), validate=True)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="图片数据解码失败") from exc
     if not raw:
         raise HTTPException(status_code=400, detail="图片数据为空")
     async with httpx.AsyncClient(timeout=120) as client:
-        resp = await client.post(f"{tripo_base_url()}/files", headers=tripo_headers(), files={"file": (name, raw)})
-    if resp.status_code != 200:
-        raise HTTPException(status_code=resp.status_code, detail=f"Tripo 图片上传失败：{tripo_error_detail(resp)}")
-    data = resp.json()
-    if data.get("code") != 0:
-        raise HTTPException(status_code=400, detail=f"Tripo 图片上传失败：{data.get('message') or data}")
-    token = (data.get("data") or {}).get("file_token") or (data.get("data") or {}).get("image_token")
-    if not token:
-        raise HTTPException(status_code=400, detail=f"Tripo 上传未返回 file_token：{data}")
+        resp = await request_tripo(client, "POST", "/files", files={"file": (name, raw)})
+    data = response_data(resp, "图片上传")
+    token = data.get("file_token") or data.get("image_token")
+    if not isinstance(token, str) or not token.strip():
+        raise HTTPException(status_code=502, detail="Tripo 上传未返回有效的 file_token")
     return {"success": True, "file_token": token}
 
 
@@ -147,14 +142,9 @@ async def create_task(payload: dict) -> dict:
     task_type, body, stripped = build_task_body(payload)
     async with httpx.AsyncClient(timeout=60) as client:
         resp = await submit_task(client, task_type, body)
-    if resp.status_code != 200:
-        raise HTTPException(status_code=resp.status_code, detail=f"Tripo 任务创建失败：{tripo_error_detail(resp)}")
-    data = resp.json()
-    if data.get("code") != 0:
-        raise HTTPException(status_code=400, detail=f"Tripo 任务创建失败：{data.get('message') or data}")
-    task_id = (data.get("data") or {}).get("task_id")
-    if not task_id:
-        raise HTTPException(status_code=400, detail=f"Tripo 未返回 task_id：{data}")
+    task_id = response_data(resp, "任务创建").get("task_id")
+    if not isinstance(task_id, str) or not task_id.strip():
+        raise HTTPException(status_code=502, detail="Tripo 未返回有效的 task_id")
     store.record(task_id, task_type, params=body)
     # 生成三模式同样挂后台观察器：任务中心/WS 进度推送覆盖全部 Tripo 任务（前端 pollTask 仍是兜底）
     asyncio.create_task(events.watch_task(task_id))
@@ -187,15 +177,20 @@ def normalize_task_output(task: dict) -> dict:
 async def query_task(task_id: str) -> dict:
     """查询单个任务并归一化输出字段（顺带回写任务档案）。"""
     async with httpx.AsyncClient(timeout=30) as client:
-        resp = await client.get(f"{tripo_base_url()}/tasks/{task_id}", headers=tripo_headers())
-    if resp.status_code != 200:
-        raise HTTPException(status_code=resp.status_code, detail=f"Tripo 任务查询失败：{tripo_error_detail(resp)}")
-    data = resp.json()
-    if data.get("code") != 0:
-        raise HTTPException(status_code=400, detail=f"Tripo 任务查询失败：{data.get('message') or data}")
-    task = data.get("data") or {}
+        resp = await request_tripo(client, "GET", f"/tasks/{task_id}")
+    task = response_data(resp, "任务查询")
     store.update(task_id, status=task.get("status"), progress=task.get("progress"), credits=task.get("credits_consumed"))
     return {"success": True, "task": normalize_task_output(task)}
+
+
+async def query_tasks(task_ids: list) -> list:
+    async with httpx.AsyncClient(timeout=30) as client:
+        resp = await request_tripo(client, "POST", "/tasks/list", json={"task_ids": task_ids})
+    tasks = response_data(resp, "批量查询", data_type=list)
+    for task in tasks:
+        if isinstance(task, dict):
+            store.update(task.get("task_id"), status=task.get("status"), progress=task.get("progress"), credits=task.get("credits_consumed"))
+    return tasks
 
 
 # ---------- 能力注册表驱动：统一提交 ----------
@@ -222,8 +217,10 @@ def _clean_params(cap, payload: dict) -> tuple:
         elif p.type in ("int", "float"):
             try:
                 num = int(value) if p.type == "int" else float(value)
-            except (TypeError, ValueError):
-                raise HTTPException(status_code=400, detail=f"参数「{label}」格式不正确")
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise HTTPException(status_code=400, detail=f"参数「{label}」格式不正确") from exc
+            if isinstance(num, float) and not math.isfinite(num):
+                raise HTTPException(status_code=400, detail=f"参数「{label}」必须是有限数值")
             if p.min is not None and num < p.min or p.max is not None and num > p.max:
                 raise HTTPException(status_code=400, detail=f"参数「{label}」超出范围（{p.min} ~ {p.max}）")
             clean[p.name] = num
@@ -283,14 +280,9 @@ async def submit_capability(cap_id: str, payload: dict) -> dict:
         body.setdefault("format", "GLB")
     async with httpx.AsyncClient(timeout=60) as client:
         resp = await submit_task(client, cap.endpoint, body)
-    if resp.status_code != 200:
-        raise HTTPException(status_code=resp.status_code, detail=f"Tripo {cap.label}失败：{tripo_error_detail(resp)}")
-    data = resp.json()
-    if data.get("code") != 0:
-        raise HTTPException(status_code=400, detail=f"Tripo {cap.label}失败：{data.get('message') or data}")
-    task_id = (data.get("data") or {}).get("task_id")
-    if not task_id:
-        raise HTTPException(status_code=400, detail=f"Tripo 未返回 task_id：{data}")
+    task_id = response_data(resp, cap.label).get("task_id")
+    if not isinstance(task_id, str) or not task_id.strip():
+        raise HTTPException(status_code=502, detail="Tripo 未返回有效的 task_id")
     store.record(task_id, cap.id, params=body)
     # 后台观察进度并经 /ws/stats 广播（前端轮询仍是完成判定的兜底）
     asyncio.create_task(events.watch_task(task_id))

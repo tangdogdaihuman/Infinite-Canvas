@@ -60,9 +60,18 @@ let capsCache = null;
 function loadCaps(){
     if(!capsCache){
         capsCache = fetch('/api/tripo/capabilities')
-            .then(r => r.json())
-            .then(d => (d && d.capabilities) || [])
-            .catch(() => []);
+            .then(r => {
+                if(!r.ok) throw new Error(`HTTP ${r.status}`);
+                return r.json();
+            })
+            .then(d => {
+                if(!Array.isArray(d?.capabilities)) throw new Error('Invalid capability list');
+                return d.capabilities;
+            })
+            .catch(() => {
+                capsCache = null;
+                return [];
+            });
     }
     return capsCache;
 }
@@ -81,7 +90,7 @@ function fieldHtml(p, value){
     if(p.type === 'bool'){
         return `<label class="tca-check" data-field="${p.name}">
             <input type="checkbox" data-cap-field="${p.name}" ${v ? 'checked' : ''}>
-            <span>${escAttr(p.label)}</span>${hint ? '' : ''}</label>`;
+            <span>${escAttr(p.label)}${p.hint ? `<span class="tca-hint">${escAttr(p.hint)}</span>` : ''}</span></label>`;
     }
     if(p.type === 'enum'){
         const opts = (p.options || []).map(o => `<option value="${escAttr(o)}" ${o === v ? 'selected' : ''}>${escAttr(o)}</option>`).join('');
@@ -100,18 +109,12 @@ function fieldHtml(p, value){
         <input class="tca-input" type="text" data-cap-field="${p.name}" value="${escAttr(v ?? '')}" placeholder="${escAttr(ph)}"></div>`;
 }
 
-function collectParams(cardEl, cap){
-    const params = {};
+function collectDraft(cardEl){
+    const values = Object.create(null);
     cardEl.querySelectorAll('[data-cap-field]').forEach(el => {
-        const name = el.dataset.capField;
-        const spec = (cap.params || []).find(p => p.name === name);
-        if(!spec) return;
-        if(spec.type === 'bool'){ params[name] = el.checked; return; }
-        const raw = (el.value ?? '').toString().trim();
-        if(raw === '') return;
-        params[name] = raw;
+        values[el.dataset.capField] = el.type === 'checkbox' ? el.checked : el.value;
     });
-    return params;
+    return values;
 }
 
 function cardHtml(cap, draft, isOpen, busy, infoText){
@@ -152,14 +155,20 @@ function bindProgressListener(node, host){
 async function runCapability(cap, cardEl, host){
     const node = host.node;
     if(node.running) return;
-    const params = collectParams(cardEl, cap);
-    draftFor(node)[cap.id] = {...draftFor(node)[cap.id], ...params};
+    const draft = collectDraft(cardEl);
+    draftFor(node)[cap.id] = draft;
+    const params = Object.create(null);
+    for(const [name, value] of Object.entries(draft)){
+        if(typeof value === 'boolean') params[name] = value;
+        else if(value.trim()) params[name] = value.trim();
+    }
     /* 按输入形态组装请求体：model_task 用原始任务 id；image 用输入图（本地路径先转 file_token）；none 仅 prompt */
     let inputRef = '';
-    if((cap.input_kind || 'model_task') === 'model_task'){
+    const inputKind = cap.input_kind || 'model_task';
+    if(inputKind === 'model_task'){
         inputRef = host.taskId();
         if(!inputRef){ node.tripoError = '请先生成 3D 模型'; host.refresh(); return; }
-    } else if(cap.input_kind === 'image'){
+    } else if(inputKind === 'image'){
         inputRef = (host.inputImage && host.inputImage()) || '';
         if(!inputRef){ node.tripoError = '缺少输入图片（请先上传或连线输入图片）'; host.refresh(); return; }
     } else if(!String(params.prompt || '').trim()){
@@ -168,28 +177,30 @@ async function runCapability(cap, cardEl, host){
         return;
     }
     node.running = true;
+    node.tripoStopped = false;
     node.tripoError = '';
     node.tripoTaskStatus = 'queued';
     node.tripoProgress = 0;
     host.refresh();
     let unbindProgress = null;
     try {
-        if(cap.input_kind === 'image' && /^(\/|data:|blob:)/.test(inputRef)){
+        if(inputKind === 'image' && /^(\/|data:|blob:)/.test(inputRef)){
             /* 本地相对路径 / data URL 上游取不到，先上传换成 file_token */
             const up = await window.TripoAPI.uploadImage(inputRef);
             inputRef = up.token;
         }
-        const payload = cap.input_kind === 'model_task'
+        const payload = inputKind === 'model_task'
             ? {original_task_id: inputRef, ...params}
-            : cap.input_kind === 'image'
+            : inputKind === 'image'
             ? {input: inputRef, ...params}
             : {...params};
-        const res = await fetch(`/api/tripo/capabilities/${cap.id}`, {
+        const res = await fetch(`/api/tripo/capabilities/${encodeURIComponent(cap.id)}`, {
             method:'POST', headers:{'Content-Type':'application/json'},
             body: JSON.stringify(payload)
         });
         const data = await res.json().catch(() => null);
         if(!res.ok) throw new Error((data && data.detail) || `${res.status} ${res.statusText}`);
+        if(!data?.task_id) throw new Error('Tripo 未返回任务 ID');
         /* WS 推进度（5s 一跳），pollTask（2.5s 一跳）兜底；两者都写同一份节点状态 */
         node.tripoWatchTaskId = data.task_id;
         unbindProgress = bindProgressListener(node, host);
@@ -197,7 +208,7 @@ async function runCapability(cap, cardEl, host){
             node.tripoTaskStatus = t.status || '';
             node.tripoProgress = Number(t.progress || 0);
             host.refresh();
-        }, 2500);
+        }, 2500, () => node.tripoStopped);
         if(cap.output === 'info'){
             /* 判定类（绑骨检测）：展示结论，不替换节点产物 */
             const out = task.output || {};
@@ -222,8 +233,10 @@ async function runCapability(cap, cardEl, host){
             else host.onResult?.(cap.id, result);
         }
     } catch(err){
-        node.tripoError = err?.message || String(err);
-        if(window.toast) window.toast(node.tripoError);
+        if(err?.code !== 'stopped'){
+            node.tripoError = err?.message || String(err);
+            if(window.toast) window.toast(node.tripoError);
+        }
     } finally {
         if(unbindProgress) unbindProgress();
         node.tripoWatchTaskId = '';
@@ -255,7 +268,7 @@ async function mount(container, host, opts={}){
             cardEl.classList.toggle('open', opens.has(cap.id));
         });
         cardEl.querySelectorAll('[data-cap-field]').forEach(el => {
-            el.addEventListener('change', () => { draftFor(host.node)[cap.id] = {...draftFor(host.node)[cap.id], ...collectParams(cardEl, cap)}; });
+            el.addEventListener('input', () => { draft[cap.id] = collectDraft(cardEl); });
             el.addEventListener('pointerdown', e => e.stopPropagation());
             el.addEventListener('dblclick', e => e.stopPropagation());
         });

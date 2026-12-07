@@ -22,8 +22,11 @@
     <script src="/static/vendor/js/lucide.js?v=2026.08.04.1786152768"></script>
     <script src="/static/js/theme.js?v=2026.08.04.1786152768"></script>
     <script src="/static/js/touch-mouse.js?v=2026.08.04.1786152768"></script>
-    <script src="/static/js/i18n.js?v=2026.08.04.1786152768"></script>
-    <link rel="stylesheet" href="/static/css/smart-canvas.css?v=2026.08.04.1790104930">
+    <script src="/static/js/i18n.js?v=2026.08.04.1796204510"></script>
+    <link rel="stylesheet" href="/static/css/angle-node.css?v=2026.08.04.1796653096">
+    <link rel="stylesheet" href="/static/css/smart-canvas.css?v=2026.08.04.1796653096">
+    <link rel="stylesheet" href="/static/css/canvas-agent.css?v=2026.08.04.1796652873">
+    <link rel="stylesheet" href="/static/css/studio-ui.css?v=2026.08.04.1796652864">
 </head>
 <body>
     <div id="shell" class="shell">
@@ -102,6 +105,10 @@
                         <div class="create-card-title">循环</div>
                         <div class="create-card-sub">控制运行轮数、批次和变量</div>
                     </span>
+                </button>
+                <button class="create-card" type="button" data-create-type="angle">
+                    <span class="create-card-icon"><i data-lucide="aperture"></i></span>
+                    <span class="create-card-title" data-i18n="nav.angle">角度控制</span>
                 </button>
                 <button class="create-card" type="button" data-create-type="minimax">
                     <span class="create-card-icon"><i data-lucide="clapperboard"></i></span>
@@ -462,10 +469,15 @@
         <div id="toast" class="toast"></div>
         <div id="mentionPreview" class="mention-preview"><img alt="preview"></div>
     </div>
-    <script src="/static/js/tripo-common.js?v=2026.08.04.1790071040"></script>
-    <script src="/static/js/tripo/preview-modal.js?v=2026.08.04.1790107833"></script>
-    <script src="/static/js/tripo/capability-actions.js?v=2026.08.04.1790108173"></script>
-    <script src="/static/js/tripo/task-center.js?v=2026.08.04.1790104667"></script>
-    <script src="/static/js/smart-canvas.js?v=2026.08.04.1790106794"></script>
+    <script src="/static/js/tripo-common.js?v=2026.08.04.1796487504"></script>
+    <script src="/static/js/tripo/preview-modal.js?v=2026.08.04.1796204370"></script>
+    <script src="/static/js/tripo/capability-actions.js?v=2026.08.04.1796204399"></script>
+    <script src="/static/js/tripo/task-center.js?v=2026.08.04.1796204453"></script>
+    <script src="/static/js/canvas-sync.js?v=2026.08.04.1796487559"></script>
+    <script src="/static/js/angle-node.js?v=2026.08.04.1796652579"></script>
+    <script src="/static/js/smart-canvas.js?v=2026.08.04.1796653096"></script>
+    <script src="/static/js/canvas-agent-bridge.js?v=2026.08.04.1796652567"></script>
+    <script src="/static/js/canvas-agent-smart.js?v=2026.08.04.1796652479"></script>
+    <script src="/static/js/canvas-agent-panel.js?v=2026.08.04.1796652939"></script>
 </body>
 </html>

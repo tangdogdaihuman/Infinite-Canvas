@@ -1,0 +1,48 @@
+.angle-controls {
+    display:grid;
+    gap:10px;
+    padding:10px;
+    color:inherit;
+    font-size:12px;
+    line-height:1.45;
+}
+.angle-stage {
+    display:grid;
+    place-items:center;
+    height:84px;
+    overflow:hidden;
+    border-radius:8px;
+    background-color:var(--soft);
+    background-image:radial-gradient(var(--grid) 1px,transparent 1px);
+    background-size:12px 12px;
+}
+.angle-preview-card {
+    width:68px;
+    height:54px;
+    border:1px solid var(--line);
+    border-radius:5px;
+    display:grid;
+    place-items:center;
+    overflow:hidden;
+    background:var(--card);
+    color:var(--muted);
+}
+.angle-preview-card > * {grid-area:1/1}
+.angle-preview-card img {width:100%;height:100%;object-fit:contain;background:var(--card);z-index:1}
+.angle-preview-card img[hidden] {display:none}
+.angle-fields {display:grid;gap:6px}
+.angle-fields label {display:grid;align-items:center;grid-template-columns:66px minmax(0,1fr) 42px;gap:8px}
+.angle-fields input {width:100%;min-width:0;accent-color:var(--strong);cursor:pointer}
+.angle-fields output {font-variant-numeric:tabular-nums;text-align:right}
+.angle-engine {display:flex;align-items:center;justify-content:space-between;gap:8px}
+.angle-engine select {background:var(--card);color:inherit;border:1px solid var(--line);border-radius:6px;padding:3px 6px}
+.angle-engine option {color:var(--text);background:var(--card)}
+.angle-source {overflow:hidden;text-overflow:ellipsis;white-space:nowrap;opacity:.78;font-size:11px}
+.angle-source-row {display:flex;align-items:center;justify-content:space-between;gap:6px;min-width:0}
+.angle-result {flex:none;border:0;background:transparent;color:inherit;text-decoration:underline;cursor:pointer}
+.image-node.angle-smart-node {--node-border:1px;background:var(--card);border:var(--node-border) solid var(--line);border-radius:12px}
+.image-node.angle-smart-node .angle-controls {width:100%;box-sizing:border-box}
+.angle-run {display:flex;align-items:center;justify-content:center;gap:6px;min-height:32px;background:var(--strong);color:var(--strong-text);border:0;border-radius:7px;cursor:pointer;font-weight:650}
+.angle-run:disabled {opacity:.6;cursor:wait}
+.angle-run svg {width:16px;height:16px}
+.angle-controls :focus-visible {outline:2px solid var(--strong);outline-offset:2px}

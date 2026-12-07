@@ -28,7 +28,7 @@ import functools
 import html
 import xml.etree.ElementTree as ET
 from typing import List, Dict, Any, Optional, Tuple
-from threading import Lock, Thread
+from threading import Lock, RLock, Thread
 import httpx
 from PIL import Image, ImageOps
 from io import BytesIO
@@ -40,7 +40,9 @@ from fastapi.staticfiles import StaticFiles
 # 嵌入式 python 的 python310._pth 只含解释器目录，脚本目录不在 sys.path，需显式补入项目根
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from providers.tripo import router as tripo_router
+from providers import canvas_agent
 from providers.tripo import events as tripo_events
+from providers.tripo.client import response_data as tripo_response_data
 from providers.tripo.config import TRIPO_BASE_URL, normalize_tripo_base_url
 from fastapi.responses import FileResponse, Response, StreamingResponse, JSONResponse
 from pydantic import BaseModel, Field
@@ -98,12 +100,15 @@ class ConnectionManager:
         print(f"WS Connected. Total: {len(self.active_connections)}, Online: {self.online_count()}")
         await self.broadcast_count()
 
-    async def disconnect(self, websocket: WebSocket, client_id: str = None):
+    def discard_connection(self, websocket: WebSocket, client_id: str = None):
         if websocket in self.active_connections:
             self.active_connections.remove(websocket)
-        self.connection_clients.pop(websocket, None)
+        client_id = self.connection_clients.pop(websocket, client_id)
         if client_id and self.user_connections.get(client_id) is websocket:
             del self.user_connections[client_id]
+
+    async def disconnect(self, websocket: WebSocket, client_id: str = None):
+        self.discard_connection(websocket, client_id)
         print(f"WS Disconnected. Total: {len(self.active_connections)}, Online: {self.online_count()}")
         await self.broadcast_count()
 
@@ -122,7 +127,7 @@ class ConnectionManager:
                 await connection.send_text(data)
             except Exception as e:
                 print(f"Broadcast error: {e}")
-                self.active_connections.remove(connection)
+                self.discard_connection(connection)
 
     async def broadcast_new_image(self, image_data: dict):
         data = json.dumps({"type": "new_image", "data": image_data})
@@ -131,7 +136,7 @@ class ConnectionManager:
                 await connection.send_text(data)
             except Exception as e:
                 print(f"Broadcast image error: {e}")
-                self.active_connections.remove(connection)
+                self.discard_connection(connection)
 
     async def broadcast_canvas_updated(self, canvas_id: str, updated_at: int, client_id: str = ""):
         data = json.dumps({
@@ -145,7 +150,7 @@ class ConnectionManager:
                 await connection.send_text(data)
             except Exception as e:
                 print(f"Broadcast canvas error: {e}")
-                self.active_connections.remove(connection)
+                self.discard_connection(connection)
 
     async def broadcast_asset_library_updated(self, updated_at: int = 0):
         data = json.dumps({
@@ -157,7 +162,7 @@ class ConnectionManager:
                 await connection.send_text(data)
             except Exception as e:
                 print(f"Broadcast asset library error: {e}")
-                self.active_connections.remove(connection)
+                self.discard_connection(connection)
 
     async def send_personal_message(self, message: dict, client_id: str):
         ws = self.user_connections.get(client_id)
@@ -166,6 +171,7 @@ class ConnectionManager:
                 await ws.send_text(json.dumps(message))
             except Exception as e:
                 print(f"Personal message error for {client_id}: {e}")
+                self.discard_connection(ws)
 
 manager = ConnectionManager()
 GLOBAL_LOOP = None
@@ -178,10 +184,7 @@ async def broadcast_tripo_task(payload: dict):
             await connection.send_text(data)
         except Exception as e:
             print(f"Broadcast tripo task error: {e}")
-            try:
-                manager.active_connections.remove(connection)
-            except ValueError:
-                pass
+            manager.discard_connection(connection)
 
 tripo_events.set_broadcaster(broadcast_tripo_task)
 
@@ -254,6 +257,13 @@ LOCAL_IMAGE_IMPORT_MAX_BYTES = int(os.getenv("LOCAL_IMAGE_IMPORT_MAX_BYTES", str
 LOCAL_IMAGE_IMPORT_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".gif"}
 RUNNINGHUB_THUMBNAIL_EXTS = (".jpg",)
 STORAGE_SETTINGS_FILE = os.path.join(DATA_DIR, "storage_settings.json")
+LOCAL_MEDIA_URL_PREFIXES = (
+    "/output/",
+    "/assets/",
+    "/api/storage-files/upload/",
+    "/api/storage-files/generated/",
+    "/api/storage-files/local/",
+)
 DEFAULT_STORAGE_DIRS = {
     "upload": OUTPUT_INPUT_DIR,
     "generated": OUTPUT_OUTPUT_DIR,
@@ -309,7 +319,7 @@ QUEUE_LOCK = Lock()
 HISTORY_LOCK = Lock()
 GLOBAL_CONFIG_LOCK = Lock()
 CONVERSATION_LOCK = Lock()
-CANVAS_LOCK = Lock()
+CANVAS_LOCK = RLock()
 LOAD_LOCK = Lock()
 RUNNINGHUB_WORKFLOW_LOCK = Lock()
 NEXT_TASK_ID = 1
@@ -2045,8 +2055,8 @@ class ProjectUpdateRequest(BaseModel):
     order: Optional[int] = None
 
 class CanvasSaveRequest(BaseModel):
-    title: str = "未命名画布"
-    icon: str = "🧩"
+    title: Optional[str] = None
+    icon: Optional[str] = None
     nodes: List[Dict[str, Any]] = []
     connections: List[Dict[str, Any]] = []
     viewport: Dict[str, Any] = {}
@@ -2595,11 +2605,26 @@ def canvas_path(canvas_id):
         raise HTTPException(status_code=400, detail="无效的画布 ID")
     return os.path.join(CANVAS_DIR, f"{cleaned}.json")
 
-def save_canvas(canvas):
-    canvas["updated_at"] = now_ms()
+def write_json_file_atomic(path, data):
+    fd, temp_path = tempfile.mkstemp(dir=os.path.dirname(path), suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+        os.replace(temp_path, path)
+    finally:
+        if os.path.exists(temp_path):
+            os.remove(temp_path)
+
+def save_canvas(canvas, *, update_revision=True, update_activity=True):
+    timestamp = now_ms()
+    previous_revision = int(canvas.get("updated_at") or 0)
+    canvas.setdefault("last_activity_at", previous_revision or timestamp)
+    if update_revision:
+        canvas["updated_at"] = max(timestamp, previous_revision + 1)
+    if update_activity:
+        canvas["last_activity_at"] = max(timestamp, int(canvas["last_activity_at"] or 0))
     with CANVAS_LOCK:
-        with open(canvas_path(canvas["id"]), 'w', encoding='utf-8') as f:
-            json.dump(canvas, f, ensure_ascii=False, indent=2)
+        write_json_file_atomic(canvas_path(canvas["id"]), canvas)
 
 def normalize_canvas_kind(kind="classic"):
     return "smart" if str(kind or "").strip().lower() == "smart" else "classic"
@@ -2621,8 +2646,7 @@ def load_projects():
 
 def save_projects(projects):
     with CANVAS_LOCK:
-        with open(PROJECTS_PATH, 'w', encoding='utf-8') as f:
-            json.dump({"projects": projects}, f, ensure_ascii=False, indent=2)
+        write_json_file_atomic(PROJECTS_PATH, {"projects": projects})
 
 def project_record(p):
     return {
@@ -2690,25 +2714,23 @@ def new_canvas(title="未命名画布", icon="layers", kind="classic", project=N
         canvas["board_x"] = float(board_x)
     if board_y is not None:
         canvas["board_y"] = float(board_y)
-    save_canvas(canvas)
+    save_canvas(canvas, update_revision=False)
     return canvas
 
 def load_canvas(canvas_id):
-    path = canvas_path(canvas_id)
-    if not os.path.exists(path):
-        raise HTTPException(status_code=404, detail="画布不存在")
-    with open(path, 'r', encoding='utf-8') as f:
-        canvas = json.load(f)
+    canvas = load_canvas_any(canvas_id)
     if canvas.get("deleted_at"):
         raise HTTPException(status_code=404, detail="画布已在回收站")
     return canvas
 
 def load_canvas_any(canvas_id):
     path = canvas_path(canvas_id)
-    if not os.path.exists(path):
-        raise HTTPException(status_code=404, detail="画布不存在")
-    with open(path, 'r', encoding='utf-8') as f:
-        return json.load(f)
+    with CANVAS_LOCK:
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                return json.load(f)
+        except FileNotFoundError:
+            raise HTTPException(status_code=404, detail="画布不存在") from None
 
 CANVAS_COLORS = {"", "red", "orange", "amber", "green", "teal", "blue", "violet", "pink", "slate"}
 
@@ -2730,6 +2752,7 @@ def canvas_record(data):
         "board_y": data.get("board_y"),
         "created_at": data.get("created_at", 0),
         "updated_at": data.get("updated_at", 0),
+        "last_activity_at": data.get("last_activity_at") or data.get("updated_at") or data.get("created_at", 0),
         "deleted_at": data.get("deleted_at", 0),
         "node_count": len(data.get("nodes", [])),
     }
@@ -2757,7 +2780,7 @@ def iter_canvas_records(include_deleted=False):
         if not filename.endswith(".json"):
             continue
         try:
-            with open(os.path.join(CANVAS_DIR, filename), 'r', encoding='utf-8') as f:
+            with CANVAS_LOCK, open(os.path.join(CANVAS_DIR, filename), 'r', encoding='utf-8') as f:
                 data = json.load(f)
         except Exception:
             continue
@@ -2773,7 +2796,7 @@ def list_canvases():
         records,
         key=lambda item: (
             0 if item.get("pinned") else 1,
-            -int(item.get("updated_at") or item.get("created_at") or 0),
+            -int(item["last_activity_at"]),
         ),
     )
 
@@ -2791,9 +2814,15 @@ def canvas_asset_url_value(value):
                 return text
     return ""
 
+def canvas_asset_local_path(url):
+    try:
+        return output_file_from_url(url)
+    except HTTPException:
+        return None
+
 def canvas_asset_downloadable_url(url):
     text = str(url or "").strip()
-    return text if text.startswith(("/output/", "/assets/", "http://", "https://")) else ""
+    return text if text.startswith((*LOCAL_MEDIA_URL_PREFIXES, "http://", "https://")) else ""
 
 def canvas_asset_kind(value, url=""):
     explicit = ""
@@ -2895,7 +2924,7 @@ def canvas_assets_index():
         if not filename.endswith(".json"):
             continue
         try:
-            with open(os.path.join(CANVAS_DIR, filename), "r", encoding="utf-8") as f:
+            with CANVAS_LOCK, open(os.path.join(CANVAS_DIR, filename), "r", encoding="utf-8") as f:
                 canvas = json.load(f)
         except Exception:
             continue
@@ -2911,7 +2940,7 @@ def canvas_assets_index():
         canvas_counts[kind] = canvas_counts.get(kind, 0) + 1
         item_counts["all"] += len(canvas_items)
         item_counts[kind] = item_counts.get(kind, 0) + len(canvas_items)
-    canvases.sort(key=lambda item: (0 if item.get("pinned") else 1, -int(item.get("updated_at") or item.get("created_at") or 0)))
+    canvases.sort(key=lambda item: (0 if item.get("pinned") else 1, -int(item["last_activity_at"])))
     items.sort(key=lambda item: int(item.get("canvas_updated_at") or item.get("created_at") or 0), reverse=True)
     categories = [
         {"id": "all", "name": "全部画布", "count": item_counts.get("all", 0), "canvas_count": canvas_counts.get("all", 0)},
@@ -2989,6 +3018,12 @@ def log_net_error(context, exc, url=""):
             print(f"[NET-ERR] {context} | {type(exc).__name__}: {exc}", flush=True)
         except Exception:
             pass
+
+def net_error_detail(exc) -> str:
+    """网络异常的可展示描述。httpx 有一批异常的 str() 为空（如 RemoteProtocolError），
+    直接拼进 detail 会让用户只看到「请求上游生图接口失败：」而看不到任何线索。"""
+    text = str(exc).strip()
+    return text or type(exc).__name__
 
 def api_headers(json_body=True, provider=None, model=""):
     if provider:
@@ -3108,7 +3143,7 @@ def looks_like_generated_image_url(value):
     if text.startswith("data:image/"):
         return True
     clean = text.split("?", 1)[0].split("#", 1)[0].lower()
-    return text.startswith(("http://", "https://", "/output/", "/assets/")) and re.search(r"\.(png|jpe?g|webp|gif|bmp|tiff?)$", clean)
+    return text.startswith(("http://", "https://", *LOCAL_MEDIA_URL_PREFIXES)) and re.search(r"\.(png|jpe?g|webp|gif|bmp|tiff?)$", clean)
 
 def looks_like_image_base64(value):
     text = str(value or "").strip()
@@ -3204,7 +3239,7 @@ def extract_images(data):
             return
         img_type = item.get("type") or "url"
         value = item.get("value")
-        if not value:
+        if not isinstance(value, str) or not value.strip():
             return
         key = (img_type, value)
         if key in seen:
@@ -3285,8 +3320,10 @@ def extract_images(data):
     current = data
     if isinstance(current, dict) and isinstance(current.get("data"), dict) and isinstance(current["data"].get("result"), dict):
         current = current["data"]
-    if isinstance(current, dict) and isinstance(current.get("result"), dict):
-        for item in current["result"].get("images") or []:
+    result = current.get("result") if isinstance(current, dict) else None
+    result_images = result.get("images") if isinstance(result, dict) else None
+    if isinstance(result_images, list):
+        for item in result_images:
             if not isinstance(item, dict):
                 collect(item)
                 continue
@@ -3328,22 +3365,23 @@ def extract_image(data):
                 if not isinstance(inline, dict):
                     continue
                 value = inline.get("data")
-                if value:
+                if isinstance(value, str) and value.strip():
                     return {
                         "type": "b64",
                         "value": value,
                         "mime_type": inline.get("mimeType") or inline.get("mime_type") or "image/png",
                     }
+    if not isinstance(data, dict):
+        raise HTTPException(status_code=502, detail="无法识别生图接口返回格式")
     if isinstance(data.get("data"), dict) and isinstance(data["data"].get("result"), dict):
         data = data["data"]
     if isinstance(data.get("result"), dict):
         result_images = data["result"].get("images") or []
-        if result_images:
-            first = result_images[0]
-            url = first.get("url")
-            if isinstance(url, list) and url:
-                return {"type": "url", "value": url[0]}
-            if isinstance(url, str) and url:
+        if isinstance(result_images, list) and result_images and isinstance(result_images[0], dict):
+            url = result_images[0].get("url")
+            if isinstance(url, list):
+                url = url[0] if url else None
+            if isinstance(url, str) and url.strip():
                 return {"type": "url", "value": url}
     flexible = extract_image_flexible(data)
     if flexible:
@@ -3354,16 +3392,21 @@ def extract_image(data):
     if not isinstance(images, list) or not images:
         raise HTTPException(status_code=502, detail="生图接口没有返回图片数据")
     first = images[0]
-    if first.get("url"):
-        return {"type": "url", "value": first["url"]}
-    if first.get("b64_json"):
-        return {"type": "b64", "value": first["b64_json"]}
+    if isinstance(first, dict):
+        url = first.get("url")
+        if isinstance(url, str) and url.strip():
+            return {"type": "url", "value": url}
+        b64 = first.get("b64_json")
+        if isinstance(b64, str) and b64.strip():
+            return {"type": "b64", "value": b64}
     flexible = extract_image_flexible(first)
     if flexible:
         return flexible
     raise HTTPException(status_code=502, detail="无法识别生图接口返回格式")
 
 def extract_task_id(data):
+    if not isinstance(data, dict):
+        return None
     if data.get("task_id"):
         return str(data["task_id"])
     if data.get("taskId"):
@@ -4415,7 +4458,7 @@ async def codex_prepare_local_media(ref_url):
     text = str(ref_url or "").strip()
     if not text:
         return "", []
-    if text.startswith(("/output/", "/assets/")):
+    if text.startswith(LOCAL_MEDIA_URL_PREFIXES):
         path = output_file_from_url(text)
         if path:
             return path, []
@@ -5274,7 +5317,7 @@ def jimeng_collect_media_values(value, outputs):
         text = value.strip()
         if not text:
             return
-        if text.startswith(("http://", "https://", "/output/", "/assets/", "file://")) or media_ext.search(text):
+        if text.startswith(("http://", "https://", "file://", *LOCAL_MEDIA_URL_PREFIXES)) or media_ext.search(text):
             outputs.append(text)
         return
     if isinstance(value, list):
@@ -5527,7 +5570,7 @@ async def jimeng_store_output_value(value, kind="image"):
     text = str(value or "").strip()
     if not text:
         return ""
-    if text.startswith("/output/") or text.startswith("/assets/"):
+    if text.startswith(LOCAL_MEDIA_URL_PREFIXES):
         return text
     if text.startswith("file://"):
         text = urllib.parse.unquote(urllib.parse.urlparse(text).path)
@@ -5582,7 +5625,7 @@ async def jimeng_prepare_local_media(ref_url, kind="image"):
     text = str(ref_url or "").strip()
     if not text:
         return "", []
-    if text.startswith("/output/") or text.startswith("/assets/"):
+    if text.startswith(LOCAL_MEDIA_URL_PREFIXES):
         path = output_file_from_url(text)
         if path:
             return path, []
@@ -5845,26 +5888,30 @@ def image_task_fail_reason(payload):
     error = task_data.get("error") if isinstance(task_data.get("error"), dict) else {}
     return task_data.get("fail_reason") or task_data.get("message") or error.get("message") or (payload.get("message") if isinstance(payload, dict) else "") or "生图任务失败"
 
+IMAGE_GATEWAY_STATUS_CODES = {502, 503, 504, 520, 522, 524}
+
 async def httpx_request_with_transient_retries(client, method, url, attempts=2, retry_delay=1.2, **kwargs):
     attempts = max(1, int(attempts or 1))
-    last_exc = None
-    retry_statuses = {502, 503, 504, 520, 522, 524}
+    read_only = method.upper() in {"GET", "HEAD"}
+    retry_errors = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)
+    if read_only:
+        retry_errors += (httpx.RemoteProtocolError, httpx.ReadError, httpx.ReadTimeout)
     for attempt in range(attempts):
         try:
             response = await client.request(method, url, **kwargs)
-            if response.status_code in retry_statuses and attempt + 1 < attempts:
-                await asyncio.sleep(retry_delay * (attempt + 1))
-                continue
-            return response
-        except (httpx.RemoteProtocolError, httpx.ReadError, httpx.ConnectError, httpx.ConnectTimeout, httpx.ReadTimeout, httpx.PoolTimeout) as exc:
-            last_exc = exc
+            if not read_only or response.status_code not in IMAGE_GATEWAY_STATUS_CODES or attempt + 1 == attempts:
+                return response
+        except retry_errors as exc:
             if attempt + 1 >= attempts:
                 raise
-            print(f"[HTTPX-RETRY] {method} {url} transient error: {exc}; retry {attempt + 2}/{attempts}", flush=True)
-            await asyncio.sleep(retry_delay * (attempt + 1))
-    if last_exc:
-        raise last_exc
-    raise httpx.HTTPError(f"请求失败：{method} {url}")
+            print(f"[HTTPX-RETRY] {method} {type(exc).__name__}; retry {attempt + 2}/{attempts}", flush=True)
+        await asyncio.sleep(retry_delay * (attempt + 1))
+
+def image_provider_json(response):
+    try:
+        return response.json()
+    except ValueError as exc:
+        raise HTTPException(status_code=502, detail="上游生图接口返回了无效的 JSON 响应。") from exc
 
 async def fetch_image_task_payload(client, task_id, provider=None):
     task_url = image_task_url_for_provider(provider, task_id)
@@ -5876,7 +5923,7 @@ async def fetch_image_task_payload(client, task_id, provider=None):
         headers=api_headers(provider=provider),
     )
     response.raise_for_status()
-    return response.json()
+    return image_provider_json(response)
 
 async def wait_for_image_task(client, task_id, provider=None):
     is_apimart = is_apimart_provider(provider)
@@ -5961,22 +6008,22 @@ def output_file_from_url(url):
     if clean.startswith("/api/storage-files/"):
         rest = clean[len("/api/storage-files/"):].lstrip("/")
         kind, _, rel = rest.partition("/")
-        return storage_file_path(kind, rel) if kind and rel else None
+        path = storage_file_path(kind, rel) if kind and rel else None
+        return path if path and os.path.isfile(path) else None
     if not (clean.startswith("/output/") or clean.startswith("/assets/")):
         return None
     if clean.startswith("/assets/"):
-        root = ASSETS_DIR
         rel = clean[len("/assets/"):]
     else:
         rel = clean[len("/output/"):]
     rel = rel.lstrip("/")
     if not rel:
         return None
-    roots = [ASSETS_DIR] if clean.startswith("/assets/") else [OUTPUT_OUTPUT_DIR, OUTPUT_DIR]
+    roots = [ASSETS_DIR] if clean.startswith("/assets/") else [OUTPUT_DIR, OUTPUT_OUTPUT_DIR]
     for root in roots:
         path = os.path.abspath(os.path.join(root, rel))
         output_root = os.path.abspath(root)
-        if os.path.commonpath([output_root, path]) == output_root and os.path.exists(path):
+        if os.path.commonpath([output_root, path]) == output_root and os.path.isfile(path):
             return path
     return None
 
@@ -7185,7 +7232,7 @@ def is_image_reference_value(value):
         return True
     if value.startswith("data:"):
         return False
-    if value.startswith("/output/") or value.startswith("/assets/"):
+    if value.startswith(LOCAL_MEDIA_URL_PREFIXES):
         path = output_file_from_url(value)
         return bool(path and content_type_for_path(path).startswith("image/"))
     clean = value.split("?", 1)[0].lower()
@@ -7200,7 +7247,7 @@ def is_video_reference_value(value):
         return True
     if value.startswith("data:"):
         return False
-    if value.startswith("/output/") or value.startswith("/assets/"):
+    if value.startswith(LOCAL_MEDIA_URL_PREFIXES):
         path = output_file_from_url(value)
         return bool(path and content_type_for_path(path).startswith("video/"))
     clean = value.split("?", 1)[0].lower()
@@ -7210,6 +7257,13 @@ def convert_output_to_jpg(url, quality=88):
     path = output_file_from_url(url)
     if not path:
         return url
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.path.startswith("/output/"):
+        legacy_prefix = os.path.normcase(os.path.join(os.path.abspath(OUTPUT_DIR), ""))
+        if not os.path.normcase(path).startswith(legacy_prefix):
+            rel = os.path.relpath(path, OUTPUT_OUTPUT_DIR)
+            parsed = parsed._replace(path=output_url_for(rel))
+            url = parsed.geturl()
     root, ext = os.path.splitext(path)
     if ext.lower() in [".jpg", ".jpeg"]:
         return url
@@ -7223,13 +7277,8 @@ def convert_output_to_jpg(url, quality=88):
             else:
                 img = img.convert("RGB")
             img.save(jpg_path, "JPEG", quality=quality, optimize=True)
-        try:
-            root = ASSETS_DIR if os.path.commonpath([os.path.abspath(ASSETS_DIR), os.path.abspath(jpg_path)]) == os.path.abspath(ASSETS_DIR) else OUTPUT_DIR
-        except ValueError:
-            root = OUTPUT_DIR
-        rel = os.path.relpath(jpg_path, root).replace("\\", "/")
-        prefix = "/assets" if root == ASSETS_DIR else "/output"
-        return f"{prefix}/{rel}"
+        url_stem, _ = os.path.splitext(parsed.path)
+        return parsed._replace(path=f"{url_stem}.jpg").geturl()
     except Exception as e:
         print(f"转换 JPG 失败: {e}")
         return url
@@ -7502,7 +7551,7 @@ def attachment_text_blocks(refs, limit_each=MAX_ATTACHMENT_TEXT_CHARS):
 def media_reference_to_url(value, max_image_size=None):
     if not isinstance(value, str) or not value:
         return ""
-    if value.startswith("/output/") or value.startswith("/assets/"):
+    if value.startswith(LOCAL_MEDIA_URL_PREFIXES):
         return reference_to_data_url({"url": value}, max_size=max_image_size)
     return value
 
@@ -7517,7 +7566,7 @@ def volcengine_media_reference_url(value, max_image_size=1536):
         return ""
     if is_private_asset_url(value):
         return value
-    if value.startswith("/output/") or value.startswith("/assets/"):
+    if value.startswith(LOCAL_MEDIA_URL_PREFIXES):
         return reference_to_data_url({"url": value}, max_size=max_image_size)
     return value
 
@@ -7702,7 +7751,7 @@ def compress_data_url_image(value, max_size=1536, jpeg_quality=88):
 def modelscope_image_url(value, max_size=1536):
     if not value:
         return value
-    if isinstance(value, str) and (value.startswith("/output/") or value.startswith("/assets/")):
+    if isinstance(value, str) and value.startswith(LOCAL_MEDIA_URL_PREFIXES):
         return reference_to_data_url({"url": value}, max_size=max_size)
     return value
 
@@ -7761,7 +7810,7 @@ def public_media_url_suffix() -> str:
 
 def local_asset_public_url(value: str) -> str:
     text = str(value or "").strip()
-    if not text.startswith(("/output/", "/assets/")):
+    if not text.startswith(LOCAL_MEDIA_URL_PREFIXES):
         return ""
     if not output_file_from_url(text):
         return ""
@@ -7786,7 +7835,7 @@ async def openai_video_proxy_public_reference_url(ref) -> str:
             local_path = urllib.parse.unquote(parsed.path or "")
         else:
             return text
-    elif text.startswith(("/output/", "/assets/")):
+    elif text.startswith(LOCAL_MEDIA_URL_PREFIXES):
         local_path = text
     if local_path and output_file_from_url(local_path):
         upload_error = ""
@@ -7817,7 +7866,7 @@ def openai_video_proxy_local_image_path(ref) -> str:
         host = (parsed.hostname or "").lower()
         if host in {"127.0.0.1", "localhost", "::1"} or re.match(r"^(192\.168\.|10\.|172\.(1[6-9]|2\d|3[01])\.)", host):
             local_path = urllib.parse.unquote(parsed.path or "")
-    elif text.startswith(("/output/", "/assets/")):
+    elif text.startswith(LOCAL_MEDIA_URL_PREFIXES):
         local_path = text
     path = output_file_from_url(local_path) if local_path else None
     if not path:
@@ -7834,7 +7883,7 @@ def apimart_video_reference_error(value: str) -> str:
     text = str(value or "").strip()
     if not text:
         return "空的视频地址"
-    if text.startswith(("/output/", "/assets/")):
+    if text.startswith(LOCAL_MEDIA_URL_PREFIXES):
         if not output_file_from_url(text):
             return "这是本地画布文件路径，但后端没有找到对应文件，请重新上传视频后再试。"
         return (
@@ -8051,7 +8100,7 @@ async def upload_image_for_apimart(client, provider, ref_url: str) -> str:
             print(f"APIMart 上传 data URL 异常: {e}")
             return f"ERR:上传异常 {e}"
     # 本地 /output/ 或 /assets/ 路径：先确认文件存在再上传
-    if ref_url.startswith("/output/") or ref_url.startswith("/assets/"):
+    if ref_url.startswith(LOCAL_MEDIA_URL_PREFIXES):
         path = output_file_from_url(ref_url)
         if not path:
             print(f"APIMart 上传跳过：本地文件不存在 {ref_url}")
@@ -8086,7 +8135,7 @@ async def upload_video_for_apimart(client, provider, ref_url: str) -> str:
     public_url = local_asset_public_url(ref_url)
     if public_url:
         return public_url
-    if not (ref_url.startswith("/output/") or ref_url.startswith("/assets/")):
+    if not ref_url.startswith(LOCAL_MEDIA_URL_PREFIXES):
         return f"ERR:{apimart_video_reference_error(ref_url)}"
     path = output_file_from_url(ref_url)
     if not path:
@@ -8146,7 +8195,7 @@ async def upload_audio_for_apimart(client, provider, ref_url: str) -> str:
             return f"ERR:音频 data URL 解码失败：{exc}"
         ext = mimetypes.guess_extension(mime) or ".mp3"
         filename, content, content_type = (f"canvas_audio{ext}", raw, mime or "audio/mpeg")
-    elif ref_url.startswith("/output/") or ref_url.startswith("/assets/"):
+    elif ref_url.startswith(LOCAL_MEDIA_URL_PREFIXES):
         path = output_file_from_url(ref_url)
         if not path:
             return "ERR:本地音频不存在或已被删除"
@@ -8406,7 +8455,7 @@ def local_media_path_for_cloud_upload(ref_url: str, allowed_prefixes=("image/", 
         raise HTTPException(status_code=400, detail="没有可上传的媒体文件")
     if ref_url.startswith("http://") or ref_url.startswith("https://"):
         return ""
-    if not (ref_url.startswith("/output/") or ref_url.startswith("/assets/")):
+    if not ref_url.startswith(LOCAL_MEDIA_URL_PREFIXES):
         raise HTTPException(status_code=400, detail="云端上传只支持画布里的本地图片或视频文件")
     path = output_file_from_url(ref_url)
     if not path:
@@ -8499,7 +8548,7 @@ async def save_ai_image_to_output(image_data, prefix="online_", category="output
             f.write(base64.b64decode(image_data["value"]))
         return output_url_for(filename, category)
     value = image_data["value"]
-    if value.startswith("/output/") or value.startswith("/assets/"):
+    if value.startswith(LOCAL_MEDIA_URL_PREFIXES):
         return value
     value = rewrite_runninghub_file_url(value)
     try:
@@ -8555,7 +8604,7 @@ def image_output_meta(url, source_item=None):
 async def save_remote_video_to_output(url, prefix="video_", category="output"):
     if not url:
         return ""
-    if url.startswith("/output/") or url.startswith("/assets/"):
+    if url.startswith(LOCAL_MEDIA_URL_PREFIXES):
         return url
     video_exts = {".mp4", ".webm", ".mov", ".m4v", ".avi", ".mkv", ".flv"}
     parsed = urllib.parse.urlparse(str(url or "").strip())
@@ -8806,9 +8855,13 @@ def normalize_volcengine_size(size, model=""):
             break
     return f"{snapped_w}x{snapped_h}"
 
-def friendly_image_error_detail(text, size="", model=""):
+def friendly_image_error_detail(text, size="", model="", *, status_code=None):
     text = str(text or "")
     lower_text = text.lower()
+    if status_code in IMAGE_GATEWAY_STATUS_CODES:
+        return f"上游网关暂时不可用（HTTP {status_code}），请稍后重试。"
+    if lower_text.lstrip().startswith(("<!doctype html", "<html", "<head", "<body")):
+        return f"上游生图接口返回了网页错误（HTTP {status_code}）。" if status_code else "上游生图接口返回了网页错误。"
     if is_gpt_image_2_model(model) and gpt_image_2_size_exceeds_supported(size):
         return gpt_image_2_size_error_message(size)
     mentions_size = any(token in lower_text for token in ["size", "resolution", "dimension"])
@@ -9095,7 +9148,7 @@ def runninghub_local_asset_path(url):
         clean = urllib.parse.unquote(text.split("?", 1)[0]).replace("\\", "/")
         rel = clean[len("/assets/output/"):]
         root = OUTPUT_OUTPUT_DIR
-    elif text.startswith("/output/") or text.startswith("/assets/"):
+    elif text.startswith(LOCAL_MEDIA_URL_PREFIXES):
         return output_file_from_url(text)
     else:
         return None
@@ -10068,7 +10121,7 @@ async def generate_runninghub_entry_image(prompt, size, model, reference_images,
             if code in (0, "0"):
                 outputs = runninghub_extract_outputs(query_raw.get("data"))
                 for remote in outputs:
-                    if str(remote or "").startswith(("http://", "https://", "/output/", "/assets/")):
+                    if str(remote or "").startswith(("http://", "https://", *LOCAL_MEDIA_URL_PREFIXES)):
                         return {"type": "url", "value": str(remote)}, query_raw
                 raise HTTPException(status_code=502, detail=f"RunningHub 任务无图片输出：{query_raw}")
             if code in (805, "805"):
@@ -10223,7 +10276,7 @@ async def generate_runninghub_video(payload, provider):
         urls = video_output_urls(result)
         if not urls:
             outputs = runninghub_extract_outputs(result)
-            urls = [url for url in outputs if str(url).startswith(("http://", "https://", "/output/", "/assets/"))]
+            urls = [url for url in outputs if str(url).startswith(("http://", "https://", *LOCAL_MEDIA_URL_PREFIXES))]
         if not urls:
             raise HTTPException(status_code=502, detail=f"RunningHub 视频生成成功但没有返回视频：{result}")
         local_urls = [await save_remote_video_to_output(url, prefix="rh_video_") for url in urls]
@@ -10384,7 +10437,15 @@ async def generate_ai_image(prompt, size, quality, model, reference_images=None,
                     else:
                         image_urls.append(reference_to_data_url(ref, max_size=1024))
                 body["image_urls"] = image_urls
-            response = await client.post(gen_url, headers=api_headers(provider=provider, model=model), json=body)
+            # 仅在发送前的连接错误上重试，避免上游已经受理时重复提交计费任务。
+            response = await httpx_request_with_transient_retries(
+                client,
+                "POST",
+                gen_url,
+                attempts=3,
+                headers=api_headers(provider=provider, model=model),
+                json=body,
+            )
         elif is_gpt2 and not image_refs and not mask_refs:
             body = {"model": model, "prompt": prompt, "size": size}
             if quality:
@@ -10460,7 +10521,7 @@ async def generate_ai_image(prompt, size, quality, model, reference_images=None,
             if response.status_code >= 400 and images_api_unsupported(response):
                 response = await post_openai_edits()
         response.raise_for_status()
-        raw = response.json()
+        raw = image_provider_json(response)
         try:
             return extract_image(raw), raw
         except HTTPException as exc:
@@ -12664,15 +12725,15 @@ async def test_provider_connection(payload: TestConnectionPayload):
         try:
             async with httpx.AsyncClient(timeout=15) as client:
                 resp = await client.get(f"{tripo_url}/account/balance", headers={"Authorization": bearer_auth_value(tripo_key), "Accept": "application/json"})
-            if resp.status_code == 200:
-                data = resp.json() if resp.text else {}
-                balance_data = data.get("data") if isinstance(data.get("data"), dict) else data
-                balance = (balance_data or {}).get("balance")
-                message = f"Tripo V3 OpenAPI 可用，余额 {balance}" if balance is not None else "Tripo V3 OpenAPI 可用"
-                return {"ok": True, "status": 200, "message": message, "model_count": 0, "image_models": [], "chat_models": [], "video_models": [], "all": [], "protocol": "tripo"}
-            return {"ok": False, "status": resp.status_code, "message": resp.text[:300]}
-        except httpx.HTTPError as e:
-            return {"ok": False, "status": 0, "message": str(e)[:300]}
+            balance_data = tripo_response_data(resp, "余额查询", allow_unwrapped=True)
+            balance = balance_data.get("balance")
+            if balance is None:
+                return {"ok": False, "status": 502, "message": "Tripo 余额接口缺少 balance 字段"}
+            return {"ok": True, "status": 200, "message": f"Tripo V3 OpenAPI 可用，余额 {balance}", "model_count": 0, "image_models": [], "chat_models": [], "video_models": [], "all": [], "protocol": "tripo"}
+        except HTTPException as exc:
+            return {"ok": False, "status": exc.status_code, "message": exc.detail}
+        except (httpx.HTTPError, httpx.InvalidURL) as exc:
+            return {"ok": False, "status": 0, "message": net_error_detail(exc)[:300]}
     base_url = (payload.base_url or "").strip().rstrip("/")
     if not base_url:
         raise HTTPException(status_code=400, detail="请先填写请求地址")
@@ -13096,12 +13157,12 @@ async def build_online_image_result(payload: OnlineImageRequest):
     except httpx.HTTPStatusError as exc:
         log_net_error(f"生图 HTTP状态错误 provider={provider.get('id')} model={model} size={request_size}", exc)
         text = exc.response.text or ''
-        friendly = friendly_image_error_detail(text, request_size, model)
+        friendly = friendly_image_error_detail(text, request_size, model, status_code=exc.response.status_code)
         detail = friendly or f"上游生图接口错误：{text[:300]}"
         raise HTTPException(status_code=exc.response.status_code, detail=detail) from exc
     except httpx.HTTPError as exc:
         log_net_error(f"生图 网络/TLS错误 provider={provider.get('id')} model={model}", exc)
-        raise HTTPException(status_code=502, detail=f"请求上游生图接口失败：{exc}") from exc
+        raise HTTPException(status_code=502, detail=f"请求上游生图接口失败：{net_error_detail(exc)}") from exc
 
     local_urls = [url for urls, _items, _raw in generated for url in (urls or []) if url]
     local_items = [item for _urls, items, _raw in generated for item in (items or []) if item.get("url")]
@@ -13748,7 +13809,7 @@ def _collect_video_url(value, urls):
     if not value:
         return
     if isinstance(value, str):
-        if value.startswith("http://") or value.startswith("https://") or value.startswith("/output/") or value.startswith("/assets/"):
+        if value.startswith(("http://", "https://", *LOCAL_MEDIA_URL_PREFIXES)):
             urls.append(value)
         return
     if isinstance(value, list):
@@ -15048,6 +15109,33 @@ async def canvas_video(payload: CanvasVideoRequest):
 
 # --- Canvas LLM ---
 
+@app.post("/api/canvas-agent/turn")
+async def canvas_agent_turn(payload: canvas_agent.AgentTurn, request: Request,
+                            x_canvas_model_key: str = Header(default="")):
+    origin = request.headers.get("origin")
+    if origin and urllib.parse.urlsplit(origin).netloc != request.headers.get("host"):
+        raise HTTPException(403, "请从画布页面连接助手。")
+    if payload.provider == "@custom":
+        endpoint = canvas_agent.completion_url(payload.base_url or "https://api.openai.com/v1")
+        key = x_canvas_model_key.strip()
+        if not key:
+            raise HTTPException(400, "请填写本次会话的 API Key。")
+        headers = {"Authorization": bearer_auth_value(key)}
+    else:
+        if payload.base_url:
+            raise HTTPException(400, "已配置平台使用其保存的 API 地址。")
+        provider = get_api_provider_exact(payload.provider)
+        protocol = effective_protocol(provider, payload.model)
+        if protocol not in ("openai", "apimart", "volcengine"):
+            raise HTTPException(400, "请选择支持 OpenAI 兼容工具调用的平台。")
+        suffix = "/api/v3/chat/completions" if protocol == "volcengine" else "/v1/chat/completions"
+        endpoint = provider_endpoint_url(provider, "chat_endpoint", suffix)
+        if x_canvas_model_key.strip():
+            headers = {"Authorization": bearer_auth_value(x_canvas_model_key)}
+        else:
+            headers = api_headers(provider=provider, model=payload.model)
+    return {"message": await canvas_agent.model_turn(payload, endpoint, headers)}
+
 @app.post("/api/canvas-llm")
 async def canvas_llm(payload: CanvasLLMRequest):
     _provider = get_api_provider(payload.provider)
@@ -15197,14 +15285,12 @@ async def delete_project(project_id: str):
     """删除项目：默认项目不可删除；其余项目删除后，其下画布回归默认项目（不删画布）。"""
     if project_id == DEFAULT_PROJECT_ID:
         raise HTTPException(status_code=400, detail="默认项目不可删除")
-    projects = ensure_default_project()
-    if not any(p.get("id") == project_id for p in projects):
-        raise HTTPException(status_code=404, detail="项目不存在")
-    projects = [p for p in projects if p.get("id") != project_id]
-    save_projects(projects)
-    # 把该项目下的画布迁回默认项目
     moved = 0
     with CANVAS_LOCK:
+        projects = ensure_default_project()
+        if not any(p.get("id") == project_id for p in projects):
+            raise HTTPException(status_code=404, detail="项目不存在")
+        # 先迁画布，再移除项目。写盘中断后，剩余画布仍可访问，操作也可重试。
         for filename in os.listdir(CANVAS_DIR):
             if not filename.endswith(".json"):
                 continue
@@ -15212,13 +15298,13 @@ async def delete_project(project_id: str):
             try:
                 with open(path, 'r', encoding='utf-8') as f:
                     data = json.load(f)
-            except Exception:
+            except (FileNotFoundError, ValueError):
                 continue
-            if str(data.get("project") or "") == project_id:
+            if isinstance(data, dict) and str(data.get("project") or "") == project_id:
                 data["project"] = DEFAULT_PROJECT_ID
-                with open(path, 'w', encoding='utf-8') as f:
-                    json.dump(data, f, ensure_ascii=False, indent=2)
+                write_json_file_atomic(path, data)
                 moved += 1
+        save_projects([p for p in projects if p.get("id") != project_id])
     return {"ok": True, "moved": moved}
 
 @app.get("/api/canvases/trash")
@@ -15242,28 +15328,29 @@ async def get_canvas_meta(canvas_id: str):
 
 @app.post("/api/canvases/{canvas_id}/meta")
 async def update_canvas_meta(canvas_id: str, payload: CanvasMetaUpdate):
-    """更新画布的轻量元数据（标题/图标/负责人/颜色/置顶）。
-    刻意不走 save_canvas（它会刷新 updated_at），以免打标签/置顶把画布顶到列表最前。"""
-    canvas = load_canvas(canvas_id)
-    if payload.title is not None:
-        canvas["title"] = (payload.title or canvas.get("title") or "未命名画布")[:80]
-    if payload.icon is not None:
-        canvas["icon"] = (payload.icon or "layers")[:32]
-    if payload.owner is not None:
-        canvas["owner"] = str(payload.owner).strip()[:40]
-    if payload.color is not None:
-        canvas["color"] = normalize_canvas_color(payload.color)
-    if payload.pinned is not None:
-        canvas["pinned"] = bool(payload.pinned)
-    if payload.project is not None:
-        canvas["project"] = str(payload.project).strip() or DEFAULT_PROJECT_ID
-    if payload.board_x is not None:
-        canvas["board_x"] = float(payload.board_x)
-    if payload.board_y is not None:
-        canvas["board_y"] = float(payload.board_y)
     with CANVAS_LOCK:
-        with open(canvas_path(canvas["id"]), 'w', encoding='utf-8') as f:
-            json.dump(canvas, f, ensure_ascii=False, indent=2)
+        canvas = load_canvas(canvas_id)
+        old_heading = (canvas.get("title"), canvas.get("icon"))
+        if payload.title is not None:
+            canvas["title"] = (payload.title or canvas.get("title") or "未命名画布")[:80]
+        if payload.icon is not None:
+            canvas["icon"] = (payload.icon or "layers")[:32]
+        if payload.owner is not None:
+            canvas["owner"] = str(payload.owner).strip()[:40]
+        if payload.color is not None:
+            canvas["color"] = normalize_canvas_color(payload.color)
+        if payload.pinned is not None:
+            canvas["pinned"] = bool(payload.pinned)
+        if payload.project is not None:
+            canvas["project"] = str(payload.project).strip() or DEFAULT_PROJECT_ID
+        if payload.board_x is not None:
+            canvas["board_x"] = float(payload.board_x)
+        if payload.board_y is not None:
+            canvas["board_y"] = float(payload.board_y)
+        heading_changed = old_heading != (canvas.get("title"), canvas.get("icon"))
+        save_canvas(canvas, update_revision=heading_changed, update_activity=False)
+    if heading_changed:
+        await manager.broadcast_canvas_updated(canvas_id, canvas["updated_at"])
     return {"canvas": canvas_record(canvas)}
 
 @app.get("/api/canvases/{canvas_id}")
@@ -15272,8 +15359,9 @@ async def get_canvas(canvas_id: str):
 
 @app.post("/api/canvases/{canvas_id}/touch")
 async def touch_canvas(canvas_id: str):
-    canvas = load_canvas(canvas_id)
-    save_canvas(canvas)
+    with CANVAS_LOCK:
+        canvas = load_canvas(canvas_id)
+        save_canvas(canvas, update_revision=False)
     return {"canvas": canvas_record(canvas), "updated_at": canvas.get("updated_at", 0)}
 
 @app.get("/api/canvas-assets")
@@ -15299,8 +15387,9 @@ async def check_canvas_assets(payload: CanvasAssetCheckRequest):
         text = str(url or "").strip()
         if not text:
             continue
-        if text.startswith("/output/") or text.startswith("/assets/"):
-            result[text] = bool(output_file_from_url(text))
+        if text.startswith(LOCAL_MEDIA_URL_PREFIXES):
+            path = canvas_asset_local_path(text)
+            result[text] = bool(path and os.path.isfile(path))
         else:
             result[text] = True
     return {"exists": result}
@@ -15378,7 +15467,7 @@ def canvas_workflow_collect_resource_refs(value, found=None):
             canvas_workflow_collect_resource_refs(item, found)
     elif isinstance(value, str):
         text = value.strip()
-        if (text.startswith("/assets/") or text.startswith("/output/")) and output_file_from_url(text):
+        if text.startswith(LOCAL_MEDIA_URL_PREFIXES):
             found.append(text)
     return found
 
@@ -15425,7 +15514,7 @@ def build_canvas_workflow_archive(payload: CanvasWorkflowExportRequest) -> Tuple
             for url in canvas_workflow_collect_resource_refs(nodes_payload):
                 if any(item.get("url") == url for item in resources):
                     continue
-                path = output_file_from_url(url)
+                path = canvas_asset_local_path(url)
                 if not path or not os.path.isfile(path):
                     continue
                 archive_name = canvas_workflow_unique_archive_name(os.path.basename(path), used)
@@ -15518,8 +15607,8 @@ async def import_canvas_workflow(file: UploadFile = File(...)):
                     target = os.path.join(import_dir, f"{uuid.uuid4().hex[:8]}_{base}")
                     with zf.open(archive) as src, open(target, "wb") as dst:
                         shutil.copyfileobj(src, dst)
-                    rel = os.path.relpath(target, ASSETS_DIR).replace("\\", "/")
-                    new_url = f"/assets/{rel}"
+                    rel = os.path.relpath(target, OUTPUT_INPUT_DIR)
+                    new_url = output_url_for(rel, "input")
                     old_url = str(res.get("url") or "").strip()
                     if old_url:
                         resource_mapping[old_url] = new_url
@@ -16374,50 +16463,56 @@ async def batch_crop_asset_library_items(payload: AssetLibraryBatchCropRequest):
 
 @app.put("/api/canvases/{canvas_id}")
 async def update_canvas(canvas_id: str, payload: CanvasSaveRequest):
-    canvas = load_canvas(canvas_id)
-    current_updated_at = int(canvas.get("updated_at") or 0)
-    if payload.base_updated_at and current_updated_at and int(payload.base_updated_at) < current_updated_at:
-        raise HTTPException(status_code=409, detail={
-            "message": "画布已被其他页面更新，已拒绝旧版本覆盖。",
-            "canvas": canvas,
-            "updated_at": current_updated_at,
-        })
-    canvas["title"] = (payload.title or canvas.get("title") or "未命名画布")[:80]
-    canvas["icon"] = (payload.icon or canvas.get("icon") or "layers")[:32]
-    canvas["kind"] = normalize_canvas_kind(canvas.get("kind"))
-    canvas["nodes"] = payload.nodes
-    canvas["connections"] = payload.connections
-    if canvas["kind"] == "smart":
-        canvas["viewport"] = payload.viewport
-    else:
-        canvas["viewport"] = canvas.get("viewport") or {"x": 0, "y": 0, "scale": 1}
-    canvas["logs"] = payload.logs[-500:]
-    canvas["settings"] = payload.settings or {}
-    save_canvas(canvas)
-    await manager.broadcast_canvas_updated(canvas_id, int(canvas.get("updated_at") or now_ms()), payload.client_id)
+    with CANVAS_LOCK:
+        canvas = load_canvas(canvas_id)
+        current_updated_at = int(canvas.get("updated_at") or 0)
+        if payload.base_updated_at and payload.base_updated_at != current_updated_at:
+            raise HTTPException(status_code=409, detail={
+                "message": "画布已被其他页面更新，已拒绝旧版本覆盖。",
+                "canvas": canvas,
+                "updated_at": current_updated_at,
+            })
+        canvas["title"] = (payload.title or canvas.get("title") or "未命名画布")[:80]
+        canvas["icon"] = (payload.icon or canvas.get("icon") or "layers")[:32]
+        canvas["kind"] = normalize_canvas_kind(canvas.get("kind"))
+        canvas["nodes"] = payload.nodes
+        canvas["connections"] = payload.connections
+        if canvas["kind"] == "smart":
+            canvas["viewport"] = payload.viewport
+        else:
+            canvas["viewport"] = canvas.get("viewport") or {"x": 0, "y": 0, "scale": 1}
+        canvas["logs"] = payload.logs[-500:]
+        canvas["settings"] = payload.settings or {}
+        save_canvas(canvas)
+    await manager.broadcast_canvas_updated(canvas_id, canvas["updated_at"], payload.client_id)
     return {"canvas": canvas}
 
 @app.delete("/api/canvases/{canvas_id}")
 async def delete_canvas(canvas_id: str):
-    canvas = load_canvas_any(canvas_id)
-    if not canvas.get("deleted_at"):
-        canvas["deleted_at"] = now_ms()
-        save_canvas(canvas)
+    with CANVAS_LOCK:
+        canvas = load_canvas_any(canvas_id)
+        if not canvas.get("deleted_at"):
+            canvas["deleted_at"] = now_ms()
+            save_canvas(canvas)
     return {"ok": True}
 
 @app.post("/api/canvases/{canvas_id}/restore")
 async def restore_canvas(canvas_id: str):
-    canvas = load_canvas_any(canvas_id)
-    if canvas.get("deleted_at"):
-        canvas.pop("deleted_at", None)
-        save_canvas(canvas)
+    with CANVAS_LOCK:
+        canvas = load_canvas_any(canvas_id)
+        if canvas.get("deleted_at"):
+            canvas.pop("deleted_at", None)
+            save_canvas(canvas)
     return {"canvas": canvas}
 
 @app.delete("/api/canvases/{canvas_id}/purge")
 async def purge_canvas(canvas_id: str):
-    path = canvas_path(canvas_id)
-    if os.path.exists(path):
-        os.remove(path)
+    with CANVAS_LOCK:
+        path = canvas_path(canvas_id)
+        if os.path.exists(path):
+            if not load_canvas_any(canvas_id).get("deleted_at"):
+                raise HTTPException(status_code=409, detail="只能永久删除回收站中的画布")
+            os.remove(path)
     return {"ok": True}
 
 # --- GPT 对话 ---
@@ -16467,11 +16562,11 @@ async def chat(payload: ChatRequest, request: Request, x_user_id: str = Header(d
             local_url = await save_ai_image_to_output(image_data, prefix="chat_")
         except httpx.HTTPStatusError as exc:
             text = exc.response.text or ""
-            detail = friendly_image_error_detail(text, image_size, model) or f"上游生图接口错误：{text[:300]}"
+            detail = friendly_image_error_detail(text, image_size, model, status_code=exc.response.status_code) or f"上游生图接口错误：{text[:300]}"
             raise HTTPException(status_code=exc.response.status_code, detail=detail) from exc
         except httpx.HTTPError as exc:
             log_net_error(f"对话生图 网络/TLS错误 model={model}", exc)
-            raise HTTPException(status_code=502, detail=f"请求上游生图接口失败：{exc}") from exc
+            raise HTTPException(status_code=502, detail=f"请求上游生图接口失败：{net_error_detail(exc)}") from exc
         assistant_message = {
             "id": uuid.uuid4().hex,
             "role": "assistant",
@@ -16623,11 +16718,11 @@ async def chat_agent(payload: ChatRequest, request: Request, x_user_id: str = He
                 raw_items.append(raw)
         except httpx.HTTPStatusError as exc:
             text = exc.response.text or ""
-            detail = friendly_image_error_detail(text, image_size, model) or f"上游生图接口错误：{text[:300]}"
+            detail = friendly_image_error_detail(text, image_size, model, status_code=exc.response.status_code) or f"上游生图接口错误：{text[:300]}"
             raise HTTPException(status_code=exc.response.status_code, detail=detail) from exc
         except httpx.HTTPError as exc:
             log_net_error(f"对话生图 网络/TLS错误 model={model}", exc)
-            raise HTTPException(status_code=502, detail=f"请求上游生图接口失败：{exc}") from exc
+            raise HTTPException(status_code=502, detail=f"请求上游生图接口失败：{net_error_detail(exc)}") from exc
         local_url = local_urls[0] if local_urls else ""
         assistant_message = {
             "id": uuid.uuid4().hex,
@@ -16914,7 +17009,7 @@ async def poll_angle_cloud(req: CloudPollRequest):
                         async with httpx.AsyncClient() as dl_client:
                             img_res = await dl_client.get(img_url)
                             if img_res.status_code == 200:
-                                filename = f"cloud_angle_{int(time.time())}.png"
+                                filename = f"cloud_angle_{uuid.uuid4().hex}.png"
                                 file_path = output_path_for(filename, "output")
                                 with open(file_path, "wb") as f:
                                     f.write(img_res.content)
@@ -17004,7 +17099,7 @@ async def generate_angle_cloud(req: CloudGenRequest):
                         async with httpx.AsyncClient() as dl_client:
                             img_res = await dl_client.get(img_url)
                             if img_res.status_code == 200:
-                                filename = f"cloud_angle_{int(time.time())}.png"
+                                filename = f"cloud_angle_{uuid.uuid4().hex}.png"
                                 file_path = output_path_for(filename, "output")
                                 with open(file_path, "wb") as f:
                                     f.write(img_res.content)

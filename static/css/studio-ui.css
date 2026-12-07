@@ -1,0 +1,33 @@
+/* Keep the studio's original palette and geometry. Only animate the active page's opacity. */
+.app-shell > .stage > iframe {
+    filter: none;
+    transform: none;
+    transition: opacity 140ms ease-out;
+}
+html:not(.studio-route-booting) .app-shell > .sidebar {
+    animation-duration: 180ms;
+}
+.app-shell > .sidebar,
+.app-shell > .sidebar:hover,
+.app-shell > .sidebar.is-pinned {
+    transition-property: width, background-color, border-color;
+    transition-duration: 160ms;
+    transition-delay: 0s;
+}
+.app-shell > .sidebar :is(.nav-item, .nav-text, .side-pill, .side-pill-text, .logo-ring) {
+    transition-duration: 140ms;
+    transition-delay: 0s;
+}
+.ws-card:hover:not(.dragging) { transform: none; }
+.ws-card, .tool-btn, .create-card {
+    transition-duration: 120ms;
+}
+@media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after {
+        scroll-behavior: auto !important;
+        animation-duration: .01ms !important;
+        animation-iteration-count: 1 !important;
+        transition-delay: 0s !important;
+        transition-duration: .01ms !important;
+    }
+}

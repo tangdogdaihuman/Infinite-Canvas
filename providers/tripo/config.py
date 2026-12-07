@@ -92,6 +92,8 @@ def tripo_headers():
 def tripo_error_detail(resp):
     try:
         data = resp.json()
-        return data.get("message") or data.get("error") or str(data)[:300]
+        if isinstance(data, dict):
+            data = data.get("message") or data.get("error") or data
+        return str(data)[:300]
     except Exception:
         return (resp.text or "")[:300]

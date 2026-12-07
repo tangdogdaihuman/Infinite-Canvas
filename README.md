@@ -34,6 +34,8 @@ https://www.fhl.mom/register?aff=86L574B4T2N9  （包含codex和GPT image 2模�
 
 --------
 
+本仓库基于 wuli大雄（hero8152）的 Infinite Canvas。原项目见 [hero8152/Infinite-Canvas](https://github.com/hero8152/Infinite-Canvas)。
+
 已经申请著作权，禁止商业用途
 
 Commercial use is prohibited.

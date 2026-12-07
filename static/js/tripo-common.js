@@ -4,6 +4,13 @@
 
 const tr = (key) => (window.StudioI18n && window.StudioI18n.t) ? window.StudioI18n.t(key) : key;
 const escapeHtml = (s) => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const TERMINAL_TASK_ERRORS = {
+    failed:['canvas.tripoFailed', 'Tripo 任务失败'],
+    cancelled:['canvas.tripoCancelled', 'Tripo 任务已在服务端取消'],
+    banned:['canvas.tripoBanned', 'Tripo 任务被限制'],
+    expired:['canvas.tripoExpired', 'Tripo 任务已过期'],
+    unknown:['canvas.tripoUnknown', 'Tripo 服务端无法识别该任务'],
+};
 
 /* ---------------- 模型目录 ----------------
  * 数据来源：Tripo 官方 SDK（tripo3d-sdk-rust versions.rs / tripo-go-sdk）注释
@@ -157,15 +164,24 @@ const TripoAPI = {
     /* 通用轮询：onProgress(task) 回调进度，成功返回 task，失败抛错
      * shouldStop() 返回 true 时抛 TripoStopped（前端"停止等待"，服务端任务仍在跑） */
     async pollTask(taskId, onProgress, intervalMs=2500, shouldStop){
+        const checkStopped = () => {
+            if(!shouldStop?.()) return;
+            const error = new Error('已停止等待');
+            error.code = 'stopped';
+            throw error;
+        };
         while(true){
             await new Promise(r => setTimeout(r, intervalMs));
-            if(shouldStop && shouldStop()){ const e = new Error('已停止等待'); e.code = 'stopped'; throw e; }
-            const data = await this.queryTask(taskId);
+            checkStopped();
+            const data = await this.queryTask(taskId).finally(checkStopped);
             const task = data.task || {};
             try { onProgress && onProgress(task); } catch(e){ /* 忽略进度回调异常 */ }
             if(task.status === 'success') return task;
-            if(task.status === 'failed') throw new Error(task.error || task.message || 'Tripo 任务失败');
-            if(task.status === 'cancelled') throw new Error('Tripo 任务已在服务端取消');
+            if(Object.hasOwn(TERMINAL_TASK_ERRORS, task.status)){
+                const [key, fallback] = TERMINAL_TASK_ERRORS[task.status];
+                const translated = tr(key);
+                throw new Error(task.error || task.message || (translated && translated !== key ? translated : fallback));
+            }
         }
     },
     /* 任务成功后把远端产物下载落盘到本地（失败时降级为远端 URL） */
@@ -300,7 +316,7 @@ async function loadFbxModule(){
  * Tripo 在 quad（四边面重拓扑）/ smart_low_poly（智能低模）任务下只产出 FBX
  * （output.model_url 形如 tripo_poly_<task>.fbx），不能再用 GLTFLoader 解析。 */
 function detectModelFormat(url){
-    const path = String(url || '').split('?')[0];
+    const path = String(url || '').split(/[?#]/)[0];
     const tail = path.slice(path.lastIndexOf('/') + 1);
     const ext = tail.includes('.') ? tail.split('.').pop().toLowerCase() : '';
     if(!ext || ext === 'glb' || ext === 'gltf') return {kind:'gltf', ext:ext || 'glb'};
@@ -314,30 +330,105 @@ function modelFormatLabel(url){
     return String(fmt.ext || 'glb').toUpperCase();
 }
 
-function mountTripoViewer(container, glbUrl, opts={}){
+function disposeModelResources(model, originalMats){
+    const geometries = new Set(), materials = new Set(), textures = new Set();
+    model.traverse(obj => {
+        if(obj.geometry) geometries.add(obj.geometry);
+        const material = originalMats?.has(obj.uuid) ? originalMats.get(obj.uuid) : obj.material;
+        (Array.isArray(material) ? material : [material]).forEach(m => {
+            if(m) materials.add(m);
+        });
+    });
+    geometries.forEach(g => g.dispose());
+    materials.forEach(m => {
+        Object.values(m).forEach(v => { if(v?.isTexture) textures.add(v); });
+        m.dispose();
+    });
+    textures.forEach(t => t.dispose());
+}
+
+function mountTripoViewer(container, modelUrl, opts={}){
 
     if(!container) return null;
-    const prev = viewers.get(container);
-    if(prev) prev.dispose();
+    viewers.get(container)?.dispose();
     container.innerHTML = `<div class="tripo-viewer-loading"><i data-lucide="loader-2" class="w-5 h-5 tripo-spin"></i></div>`;
     if(window.lucide) window.lucide.createIcons();
 
-    const state = {disposed:false, raf:0, renderer:null, dispose(){}};
+    let renderer, controls, model, io, resizeObserver;
+    let raf = 0;
+    const state = {disposed:false, dispose};
     viewers.set(container, state);
+
+    function dispose(){
+        if(state.disposed) return;
+        state.disposed = true;
+        viewers.delete(container);
+        cancelAnimationFrame(raf);
+        io?.disconnect();
+        resizeObserver?.disconnect();
+        controls?.dispose();
+        if(model) disposeModelResources(model);
+        if(renderer){
+            renderer.dispose();
+            renderer.forceContextLoss();
+            renderer.domElement.remove();
+        }
+    }
+
+    function showFallback(reason){
+        if(state.disposed) return;
+        dispose();
+        if(container.isConnected){
+            container.innerHTML = `<div class="tripo-viewer-fallback">${escapeHtml(reason)}</div>`;
+        }
+    }
 
     (async () => {
         let mods;
         try { mods = await loadThreeModules(); }
         catch(err){
-            container.innerHTML = `<div class="tripo-viewer-fallback">${escapeHtml(tr('tripo.viewerFailed') || '3D 预览加载失败')}</div>`;
+            showFallback(tr('tripo.viewerFailed') || '3D 预览加载失败');
             return;
         }
-        if(state.disposed || !container.isConnected) return;
+        if(state.disposed || !container.isConnected){ dispose(); return; }
         const {THREE, GLTFLoader, OrbitControls} = mods;
+
+        const fmt = detectModelFormat(modelUrl);
+        if(fmt.kind === 'unsupported'){
+            showFallback(`${fmt.ext.toUpperCase()} 格式不支持内置预览，可用下方「转换」导出 GLB`);
+            return;
+        }
+        let loaded;
+        try {
+            if(fmt.kind === 'fbx'){
+                const {FBXLoader} = await loadFbxModule();
+                loaded = await new FBXLoader().loadAsync(modelUrl);
+            } else {
+                const gltf = await new GLTFLoader().loadAsync(modelUrl);
+                loaded = gltf.scene || (gltf.scenes || [])[0];
+            }
+        } catch(err){
+            showFallback(tr('tripo.modelLoadFailed') || '模型加载失败');
+            return;
+        }
+        if(state.disposed || !container.isConnected){
+            if(loaded) disposeModelResources(loaded);
+            dispose();
+            return;
+        }
+        model = loaded;
+        if(!model){
+            showFallback(tr('tripo.modelLoadFailed') || '模型加载失败');
+            return;
+        }
 
         const width = container.clientWidth || 320;
         const height = container.clientHeight || 220;
-        const renderer = new THREE.WebGLRenderer({antialias:true, alpha:true});
+        try { renderer = new THREE.WebGLRenderer({antialias:true, alpha:true}); }
+        catch(err){
+            showFallback(tr('tripo.viewerFailed') || '3D 预览加载失败');
+            return;
+        }
         renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
         renderer.setSize(width, height);
         renderer.outputColorSpace = THREE.SRGBColorSpace;
@@ -348,7 +439,7 @@ function mountTripoViewer(container, glbUrl, opts={}){
         const dir = new THREE.DirectionalLight(0xffffff, 1.6);
         dir.position.set(2.5, 4, 3);
         scene.add(hemi, dir);
-        const controls = new OrbitControls(camera, renderer.domElement);
+        controls = new OrbitControls(camera, renderer.domElement);
         controls.enableDamping = true;
         controls.dampingFactor = 0.08;
         controls.autoRotate = opts.autoRotate !== false;
@@ -360,22 +451,7 @@ function mountTripoViewer(container, glbUrl, opts={}){
         renderer.domElement.style.width = '100%';
         renderer.domElement.style.height = '100%';
 
-        const fmt = detectModelFormat(glbUrl);
         try {
-            let model;
-            if(fmt.kind === 'fbx'){
-                const {FBXLoader} = await loadFbxModule();
-                model = await new FBXLoader().loadAsync(glbUrl);
-            } else if(fmt.kind === 'gltf'){
-                const gltf = await new GLTFLoader().loadAsync(glbUrl);
-                model = gltf.scene || (gltf.scenes || [])[0];
-            } else {
-                const e = new Error(`unsupported:${fmt.ext}`);
-                e.code = 'unsupported';
-                throw e;
-            }
-            if(state.disposed) return;
-            if(!model) throw new Error('empty model');
             const box = new THREE.Box3().setFromObject(model);
             const center = box.getCenter(new THREE.Vector3());
             const size = box.getSize(new THREE.Vector3());
@@ -390,29 +466,27 @@ function mountTripoViewer(container, glbUrl, opts={}){
             controls.target.set(0, 0, 0);
             controls.update();
         } catch(err){
-            const reason = err?.code === 'unsupported'
-                ? `${String(fmt.ext || '').toUpperCase()} 格式不支持内置预览，可用下方「转换」导出 GLB`
-                : (tr('tripo.modelLoadFailed') || '模型加载失败');
-            container.innerHTML = `<div class="tripo-viewer-fallback">${escapeHtml(reason)}</div>`;
+            showFallback(tr('tripo.modelLoadFailed') || '模型加载失败');
             return;
         }
 
         let visible = true;
-        const io = ('IntersectionObserver' in window) ? new IntersectionObserver(entries => {
+        io = ('IntersectionObserver' in window) ? new IntersectionObserver(entries => {
             visible = entries.some(en => en.isIntersecting);
         }, {threshold: 0.05}) : null;
         if(io) io.observe(container);
 
         const tick = () => {
             if(state.disposed) return;
-            state.raf = requestAnimationFrame(tick);
-            if(!visible || !container.isConnected) return;
+            if(!container.isConnected){ dispose(); return; }
+            raf = requestAnimationFrame(tick);
+            if(!visible) return;
             controls.update();
             renderer.render(scene, camera);
         };
         tick();
 
-        const resizeObserver = ('ResizeObserver' in window) ? new ResizeObserver(() => {
+        resizeObserver = ('ResizeObserver' in window) ? new ResizeObserver(() => {
             const w = container.clientWidth, h = container.clientHeight;
             if(!w || !h) return;
             camera.aspect = w / h;
@@ -421,31 +495,9 @@ function mountTripoViewer(container, glbUrl, opts={}){
         }) : null;
         if(resizeObserver) resizeObserver.observe(container);
 
-        state.dispose = () => {
-            state.disposed = true;
-            cancelAnimationFrame(state.raf);
-            if(io) io.disconnect();
-            if(resizeObserver) resizeObserver.disconnect();
-            controls.dispose();
-            scene.traverse(obj => {
-                if(obj.geometry) obj.geometry.dispose();
-                if(obj.material){
-                    (Array.isArray(obj.material) ? obj.material : [obj.material]).forEach(m => {
-                        Object.values(m).forEach(v => { if(v && v.isTexture) v.dispose(); });
-                        m.dispose();
-                    });
-                }
-            });
-            renderer.dispose();
-            if(renderer.domElement.parentNode) renderer.domElement.parentNode.removeChild(renderer.domElement);
-        };
     })();
 
-    state.dispose = state.dispose || function(){};
-    const originalDispose = state.dispose;
-    return {
-        dispose(){ originalDispose(); state.disposed = true; cancelAnimationFrame(state.raf); }
-    };
+    return state;
 }
 
 /* ---------------- 导出 ---------------- */
@@ -454,6 +506,7 @@ window.TripoUI = {
     mountBalance: mountTripoBalance,
     refreshBalance: refreshTripoBalance,
     mountViewer: mountTripoViewer,
+    disposeModelResources,
     detectModelFormat,
     modelFormatLabel,
     escapeHtml,

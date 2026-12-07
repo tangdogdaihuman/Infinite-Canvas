@@ -88,7 +88,7 @@ async function fbxMod(){
 }
 function detectKind(url){
     if(window.TripoUI?.detectModelFormat) return window.TripoUI.detectModelFormat(url).kind;
-    const path = String(url || '').split('?')[0];
+    const path = String(url || '').split(/[?#]/)[0];
     const tail = path.slice(path.lastIndexOf('/') + 1);
     const ext = tail.includes('.') ? tail.split('.').pop().toLowerCase() : '';
     if(!ext || ext === 'glb' || ext === 'gltf') return 'gltf';
@@ -98,7 +98,7 @@ function detectKind(url){
 
 /* ---------------- 组件状态 ---------------- */
 const S = {
-    built:false, open:false, url:'', name:'',
+    built:false, open:false, url:'', name:'', requestId:0,
     mods:null, renderer:null, scene:null, camera:null, controls:null, model:null, raf:0,
     originalMats:new Map(), spinOn:false,
     displayMode:'texture',          // texture / clay / claywire / wire / mapview（贴图贴模型）
@@ -237,14 +237,18 @@ function ensureRenderer(){
     };
     S.resize = resize;
     if('ResizeObserver' in window) new ResizeObserver(resize).observe(S.el.stage);
-    resize();
+}
+
+function startRendering(){
+    if(S.raf) return;
     const tick = () => {
-        S.raf = requestAnimationFrame(tick);
+        S.raf = 0;
         if(!S.open) return;
         S.controls.update();
         S.renderer.render(S.scene, S.camera);
+        S.raf = requestAnimationFrame(tick);
     };
-    tick();
+    S.raf = requestAnimationFrame(tick);
 }
 
 function frameCamera(recenter){
@@ -325,26 +329,12 @@ function applyDisplay(){
 
 /* 点贴图列表项：2D 大图 + 该贴图套到模型上（mapview 模式） */
 function enterMapPreview(index){
-    const m = S.maps[index];
-    if(!m) return;
+    const texture = S.maps[index]?.texture;
+    if(!texture) return;
     const {THREE} = S.mods;
-    /* 通过贴图源找 texture 对象（collectMaps 只存了 image；重新从材质里取 uuid 对应的 texture） */
-    let tex = null;
-    S.model.traverse(o => {
-        if(!o.isMesh || tex) return;
-        const list = Array.isArray(o.material) ? o.material : [o.material];
-        list.forEach(mat => {
-            if(!mat || tex) return;
-            MAP_DEFS.forEach(([key]) => {
-                const t = mat[key];
-                if(t && t.uuid === m.uuid) tex = t;
-            });
-        });
-    });
-    if(!tex) return;
     if(S.mapPreviewMat) S.mapPreviewMat.dispose();
     /* 选中贴图直接作为 map 套上（texture 对象来自原材质，引用共享不 dispose） */
-    S.mapPreviewMat = new THREE.MeshStandardMaterial({map:tex, roughness:0.85, metalness:0});
+    S.mapPreviewMat = new THREE.MeshStandardMaterial({map:texture, roughness:0.85, metalness:0});
     S.displayMode = 'mapview';
     renderModeButtons();
     applyDisplay();
@@ -394,7 +384,7 @@ function collectMaps(){
                     const entry = seen.get(id);
                     if(!entry.labels.includes(label)) entry.labels.push(label);
                 } else {
-                    seen.set(id, {uuid:id, key, labels:[label], image:img, width:img.width || img.naturalWidth, height:img.height || img.naturalHeight});
+                    seen.set(id, {texture:tex, labels:[label], image:img, width:img.width || img.naturalWidth, height:img.height || img.naturalHeight});
                 }
             });
         });
@@ -421,7 +411,6 @@ function renderMapList(){
         btn.addEventListener('click', () => {
             S.activeMap = i;
             renderMapList();
-            drawActiveMap();
             /* 贴图贴到模型上实时预览（UV 映射后的实际效果） */
             enterMapPreview(i);
         });
@@ -453,15 +442,7 @@ function disposeModel(){
     clearWireOverlays();
     if(S.mapPreviewMat){ S.mapPreviewMat.dispose(); S.mapPreviewMat = null; }
     S.scene.remove(S.model);
-    S.model.traverse(o => {
-        if(o.geometry) o.geometry.dispose();
-        const list = Array.isArray(o.material) ? o.material : [o.material];
-        list.forEach(m => {
-            if(!m) return;
-            Object.values(m).forEach(v => { if(v && v.isTexture) v.dispose(); });
-            if(m !== S.clayMat && m !== S.wireMat) m.dispose?.();
-        });
-    });
+    window.TripoUI.disposeModelResources(S.model, S.originalMats);
     S.model = null;
     S.originalMats.clear();
     S.maps = [];
@@ -470,7 +451,7 @@ function disposeModel(){
     renderModeButtons();
 }
 
-async function loadModel(url){
+async function loadModel(url, requestId){
     const kind = detectKind(url);
     if(kind === 'unsupported'){
         S.el.stats.innerHTML = '该格式暂不支持内置预览';
@@ -485,8 +466,11 @@ async function loadModel(url){
         const gltf = await new S.mods.GLTFLoader().loadAsync(url);
         model = gltf.scene || (gltf.scenes || [])[0];
     }
+    if(requestId !== S.requestId){
+        if(model) window.TripoUI.disposeModelResources(model);
+        return false;
+    }
     if(!model) throw new Error('empty model');
-    disposeModel();
     S.model = model;
     S.originalMats.clear();
     model.traverse(o => { if(o.isMesh) S.originalMats.set(o.uuid, o.material); });
@@ -506,6 +490,10 @@ async function open(opts){
     buildDom();
     const url = (opts?.url || '').trim();
     if(!url) return;
+    const requestId = ++S.requestId;
+    disposeModel();
+    S.displayMode = 'texture';
+    renderModeButtons();
     S.url = url;
     S.name = (opts?.name || '').trim();
     S.el.name.textContent = S.name ? `· ${S.name}` : '';
@@ -518,12 +506,17 @@ async function open(opts){
     S.el.mapview.classList.remove('show');
     S.el.mapnote.textContent = '';
     try {
-        S.mods = await threeMods();
+        const mods = await threeMods();
+        if(requestId !== S.requestId) return;
+        S.mods = mods;
         ensureRenderer();
-        if(S.url !== url) return; /* 加载期间已切换目标 */
-        await loadModel(url);
+        S.resize();
+        S.controls.autoRotate = S.spinOn;
+        startRendering();
+        await loadModel(url, requestId);
     } catch(err){
-        S.el.stats.innerHTML = '模型加载失败';
+        if(requestId !== S.requestId) return;
+        S.el.stats.textContent = '模型加载失败';
         S.el.dims.textContent = String(err?.message || err);
     }
 }
@@ -531,7 +524,11 @@ async function open(opts){
 function close(){
     if(!S.open) return;
     S.open = false;
+    S.requestId++;
+    cancelAnimationFrame(S.raf);
+    S.raf = 0;
     S.el.backdrop.classList.remove('open');
+    disposeModel();
 }
 
 function toggle(opts){

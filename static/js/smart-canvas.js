@@ -495,12 +495,15 @@ function smartOriginalMediaUrl(itemOrUrl){
     } catch(e) {}
     return text;
 }
+function isStoredCanvasMediaUrl(url){
+    return /^\/(?:output|assets|api\/storage-files)\//.test(url);
+}
 function smartMediaPreviewUrl(itemOrUrl, size=512){
     const raw = smartOriginalMediaUrl(itemOrUrl);
     const displayItem = typeof itemOrUrl === 'object' && itemOrUrl ? {...itemOrUrl, url:raw} : raw;
     const displayUrl = displayMediaUrl(displayItem);
     if(!raw || raw.startsWith('data:') || raw.startsWith('blob:')) return displayUrl;
-    if(!raw.startsWith('/output/') && !raw.startsWith('/assets/')) return displayUrl;
+    if(!isStoredCanvasMediaUrl(raw)) return displayUrl;
     if(!/\.(png|jpe?g|webp|gif|bmp|avif|tiff?|mp4|webm|mov|m4v|avi|mkv)(\?|#|$)/i.test(raw)) return displayUrl;
     const width = Math.max(64, Math.min(2048, Math.round(Number(size) || 512)));
     return `/api/media-preview?w=${width}&url=${encodeURIComponent(raw)}`;
@@ -760,7 +763,7 @@ function canvasForStorage(){
     // 日志预览的临时节点（编辑器打开期间临时塞进 nodes）绝不能被持久化，否则刷新后会留下幽灵节点。
     if(Array.isArray(clean.nodes)) clean.nodes = clean.nodes.filter(node => node.id !== SMART_LOG_PREVIEW_NODE_ID);
     (clean.nodes || []).forEach(node => {
-        if(Array.isArray(node.images)) node.images = node.images.map(mediaItemForStorage);
+        if(Array.isArray(node.images)) node.images = node.images.map(img => mediaItemForStorage(stripImageGenerationMeta(img)));
         if(node.runSettings) node.runSettings = settingsForStorage(node.runSettings);
         if(node.type === 'smart-minimax') node.timelinePlaying = false;
     });
@@ -1216,8 +1219,8 @@ function canvasListUrlForProject(projectId){
     const pid = rememberCanvasListProject(projectId);
     return `/static/canvas-list.html?project=${encodeURIComponent(pid)}`;
 }
-function backToCanvasList(){
-    savePromptDraftForCurrent();
+async function backToCanvasList(){
+    if((canvasSaveDirty || canvasSyncInFlight) && !await saveCanvas()) return;
     window.location.href = canvasListUrlForProject(canvas?.project || sourceProjectId || 'default');
 }
 function promptPlainText(){
@@ -1917,6 +1920,7 @@ function imageLayout(images, scale=1, node=null){
         if(groupThumbLayout) return groupThumbLayout;
         return {cols:1, rows:1, ...smartGroupLayoutSize(node), thumb:96, single:true};
     }
+    if(node?.type === 'smart-angle') return {cols:1, rows:1, width:310, height:304, thumb:96, single:true};
     if(node?.type === 'smart-tripo'){
         const side = Math.max(240, Math.round(Number(node.w) || 420));
         return {cols:1, rows:1, width:side, height:side, thumb:96, single:true};
@@ -3989,7 +3993,7 @@ async function rhBuildWorkflowRequestExtras(media, nodeInfoList, sourceSettings=
 async function rhUploadValueIfNeeded(value, sourceSettings=settings){
     const text = String(value || '').trim();
     if(!text) return '';
-    if(!/^https?:\/\//i.test(text) && !text.startsWith('/output/') && !text.startsWith('/assets/')) return text;
+    if(!/^https?:\/\//i.test(text) && !isStoredCanvasMediaUrl(text)) return text;
     const res = await fetch('/api/runninghub/upload-asset', {
         method:'POST',
         headers:{'Content-Type':'application/json'},
@@ -5220,26 +5224,21 @@ function handleAssetLibraryUpdatedMessage(data={}){
 // 多人协作同步：一个稳定的客户端 id，既用于 WS 连接，也随 saveCanvas 上报，
 // 服务器广播 canvas_updated 时带回 client_id，自己发的就忽略，避免自我刷新。
 const smartClientId = `canvas_smart_${Math.random().toString(36).slice(2, 10)}${Date.now().toString(36).slice(-4)}`;
-let canvasSyncInFlight = false;
+let canvasSyncInFlight = null;
+let canvasSaveDirty = false;
+let saveCanvasAgain = false;
+let lastSavedCanvas = {};
+window.addEventListener('beforeunload', event => {
+    if(!canvasSaveDirty) return;
+    event.preventDefault();
+    event.returnValue = true;
+});
 let canvasSyncTimer = null;
 let canvasMetaPollTimer = null;
 let connectionLayerRaf = 0;
-function mergeSmartImageLists(localImgs, remoteImgs){
-    const out = [];
-    const seen = new Set();
-    (localImgs || []).forEach(img => {
-        const u = img && img.url;
-        if(u && seen.has(u)) return;
-        if(u) seen.add(u);
-        out.push(img);
-    });
-    (remoteImgs || []).forEach(img => {
-        const u = img && img.url;
-        if(!u || seen.has(u)) return;
-        seen.add(u);
-        out.push(img);
-    });
-    return out;
+function mergeSmartImageLists(localImgs, remoteImgs, baseImgs){
+    const keyFor = image => image.url || JSON.stringify(image);
+    return window.CanvasSync.mergeItems(baseImgs || [], localImgs || [], remoteImgs || [], keyFor);
 }
 function smartNodeInFlight(node){
     if(smartNodeHasCompletedResult(node)) return false;
@@ -5382,70 +5381,67 @@ function syncRunButtonState(node=selectedNode()){
     // 不再因为“画布上有任意循环/级联在跑”就全局禁用——跑循环时仍可对其他节点点生成。
     runBtn.disabled = !isSmartRunnableNode(node) || smartNodeInFlight(node) || smartCascadeIsLoopRunning(node?.id);
 }
-function mergeSmartNode(local, remote){
-    const images = mergeSmartImageLists(local.images, remote.images);
+function mergeSmartNode(local, remote, base){
+    const images = mergeSmartImageLists(local.images, remote.images, base?.images);
+    const merge = (preferred, other) => {
+        const merged = window.CanvasSync.mergeFields(preferred, other, base);
+        const stateFields = [
+            'running', 'pending', 'queued', 'pendingTasks', 'jimengPending', '_runMetaTargetId',
+            'runStartedAt', 'runFinishedAt', 'runElapsedMs', 'runTimerHidden'
+        ];
+        for(const key of stateFields){
+            if(Object.prototype.hasOwnProperty.call(preferred, key)) merged[key] = preferred[key];
+            else delete merged[key];
+        }
+        return {...merged, images};
+    };
     const localDone = smartNodeHasCompletedResult(local);
     const remoteDone = smartNodeHasCompletedResult(remote);
     const localBusy = smartNodeInFlight(local);
     const remoteBusy = smartNodeInFlight(remote);
-    if(localDone && remoteBusy && !remoteDone) return completeSmartNodeWithImages(local, images);
-    if(remoteDone && localBusy && !localDone) return completeSmartNodeWithImages(remote, images);
+    if(localDone && remoteBusy && !remoteDone) return completeSmartNodeWithImages(merge(local, remote), images);
+    if(remoteDone && localBusy && !localDone) return completeSmartNodeWithImages(merge(remote, local), images);
     if(localDone && remoteDone){
         const localFinished = Number(local.runFinishedAt || 0);
         const remoteFinished = Number(remote.runFinishedAt || 0);
-        return completeSmartNodeWithImages(remoteFinished >= localFinished ? remote : local, images);
+        const merged = remoteFinished >= localFinished ? merge(remote, local) : merge(local, remote);
+        return completeSmartNodeWithImages(merged, images);
     }
-    // 本地正在生成/排队的节点完全以本地为准，只把对方可能多出来的图并进来，绝不被对方旧状态冲掉
-    if(smartNodeInFlight(local)){
-        return {...local, images};
-    }
-    // 否则以对方（最新保存方）的布局/标题/设置为基底，但图片取并集——双方生成结果都不丢
-    const merged = {...remote, images};
+    if(localBusy) return merge(local, remote);
+    const merged = merge(remote, local);
     return smartNodeHasDisplayResult(merged) && (merged.pending || merged.queued || smartPendingTasks(merged).length)
         ? completeSmartNodeWithImages(merged, images)
         : merged;
 }
-function mergeSmartNodeLists(localNodes, remoteNodes){
-    const localById = new Map((localNodes || []).map(n => [n.id, n]));
-    const remoteById = new Map((remoteNodes || []).map(n => [n.id, n]));
-    const order = [];
-    const seen = new Set();
-    (localNodes || []).forEach(n => { if(!seen.has(n.id)){ seen.add(n.id); order.push(n.id); } });
-    (remoteNodes || []).forEach(n => { if(!seen.has(n.id)){ seen.add(n.id); order.push(n.id); } });
-    return order.map(id => {
-        const local = localById.get(id);
-        const remote = remoteById.get(id);
-        if(local && !remote) return local;     // 仅本地存在：保留（我新建的节点；对方删了也宁可复活也不丢结果）
-        if(remote && !local) return remote;     // 仅对方存在：加入对方新建的节点
-        return mergeSmartNode(local, remote);
-    }).filter(Boolean);
-}
-function mergeSmartConnections(localConns, remoteConns, nodeIds){
-    const out = [];
-    const seen = new Set();
-    [...(localConns || []), ...(remoteConns || [])].forEach(c => {
-        if(!c || !nodeIds.has(c.from) || !nodeIds.has(c.to)) return;
-        const key = `${c.from}->${c.to}:${c.kind || 'flow'}`;
-        if(seen.has(key)) return;
-        seen.add(key);
-        out.push(c);
-    });
-    return out;
-}
 function applyMergedServerCanvas(serverCanvas){
-    if(!serverCanvas || !canvas) return false;
-    const remoteNodes = (Array.isArray(serverCanvas.nodes) ? serverCanvas.nodes : []).map(normalizeLegacySmartNode).filter(Boolean);
-    const mergedNodes = mergeSmartNodeLists(nodes, remoteNodes);
-    const nodeIds = new Set(mergedNodes.map(n => n.id));
-    nodes = mergedNodes;
-    canvas.connections = mergeSmartConnections(canvas.connections, serverCanvas.connections, nodeIds);
+    const updatedAt = Number(serverCanvas?.updated_at || 0);
+    if(!canvas || updatedAt <= Number(canvas.updated_at || 0)) return false;
+    const {equal, mergeItems, mergeLogs} = window.CanvasSync;
+    const composerBefore = activeComposerNode();
+    const remoteNodes = (serverCanvas.nodes || []).map(normalizeLegacySmartNode).filter(Boolean);
+    nodes = mergeItems(lastSavedCanvas.nodes || [], nodes, remoteNodes, node => node.id, mergeSmartNode);
+    const nodeIds = new Set(nodes.map(node => node.id));
+    const connectionKey = connection => `${connection.from}->${connection.to}:${connection.kind || 'flow'}`;
+    canvas.connections = mergeItems(lastSavedCanvas.connections || [], canvas.connections || [], serverCanvas.connections || [], connectionKey)
+        .filter(connection => nodeIds.has(connection.from) && nodeIds.has(connection.to));
+    canvas.logs = mergeLogs(lastSavedCanvas.logs || [], canvas.logs || [], serverCanvas.logs || []);
+    lastSavedCanvas = structuredClone({...serverCanvas, nodes:remoteNodes});
+    selectedIds = selectedIds.filter(id => nodeIds.has(id));
+    if(!nodeIds.has(selectedId)) selectedId = selectedIds[0] || '';
     const cleanedState = clearCompletedNodeBusyStates();
     const recoveredLoopOutputs = recoverStuckLoopOutputsFromLogs();
-    canvas.updated_at = Number(serverCanvas.updated_at || canvas.updated_at || 0);
+    canvas.updated_at = updatedAt;
+    canvas.icon = serverCanvas.icon || canvas.icon;
     if(canvas.title !== serverCanvas.title && serverCanvas.title){
         canvas.title = serverCanvas.title;
         const titleEl = document.getElementById('smartTitle');
         if(titleEl) titleEl.textContent = canvas.title;
+    }
+    const composerAfter = activeComposerNode();
+    if(composerBefore && composerAfter && composerBefore !== composerAfter){
+        const promptFields = ['promptDraftHtml', 'promptDraftText', 'runPrompt', 'runPromptRefs'];
+        if(promptFields.some(key => !equal(composerBefore[key], composerAfter[key]))) loadPromptDraft(composerAfter);
+        if(!equal(composerBefore.runSettings, composerAfter.runSettings)) settings = smartSettingsForNode(composerAfter);
     }
     render();
     if(typeof scheduleConnectionLayerRefresh === 'function') scheduleConnectionLayerRefresh();
@@ -5456,7 +5452,7 @@ function applyMergedServerCanvas(serverCanvas){
     return true;
 }
 async function mergeReloadCanvasNow(){
-    if(!canvasId) return;
+    if(!canvasId || !canvas || canvasSaveDirty || canvasSyncInFlight) return;
     if(dragState || selectionState){
         // 用户正在拖拽/框选，稍后再合并，别打断操作
         scheduleCanvasMergeReload(600);
@@ -5466,7 +5462,12 @@ async function mergeReloadCanvasNow(){
         const res = await fetch(`/api/canvases/${encodeURIComponent(canvasId)}`);
         if(!res.ok) return;
         const data = await res.json();
-        if(data && data.canvas) applyMergedServerCanvas(data.canvas);
+        if(canvasSaveDirty || canvasSyncInFlight) return;
+        if(dragState || selectionState){
+            scheduleCanvasMergeReload(600);
+            return;
+        }
+        applyMergedServerCanvas(data.canvas);
     } catch(e) {}
 }
 function scheduleCanvasMergeReload(delay=200){
@@ -5477,7 +5478,7 @@ function handleCanvasUpdatedMessage(data={}){
     if(!data || data.type !== 'canvas_updated') return;
     if(!canvasId || data.canvas_id !== canvasId) return;
     if(data.client_id && data.client_id === smartClientId) return; // 自己发的，忽略
-    if(canvasSyncInFlight) return; // 我正在保存，保存完成/409 合并会处理
+    if(canvasSaveDirty || canvasSyncInFlight) return;
     const remoteUpdatedAt = Number(data.updated_at || 0);
     if(remoteUpdatedAt && remoteUpdatedAt <= Number(canvas?.updated_at || 0)) return;
     scheduleCanvasMergeReload(200);
@@ -5487,7 +5488,7 @@ function startCanvasMetaPoll(){
     if(canvasMetaPollTimer) return;
     canvasMetaPollTimer = setInterval(async () => {
         if(!canvasId || !canvas) return;
-        if(canvasSyncInFlight || dragState || selectionState) return;
+        if(canvasSaveDirty || canvasSyncInFlight || dragState || selectionState) return;
         try {
             const res = await fetch(`/api/canvases/${encodeURIComponent(canvasId)}/meta`);
             if(!res.ok) return;
@@ -6034,6 +6035,7 @@ async function loadCanvas(){
         document.title = canvas.title || tr('canvas.smartCanvas');
         document.getElementById('smartTitle').textContent = canvas.title || tr('canvas.smartCanvas');
         nodes = (Array.isArray(canvas.nodes) ? canvas.nodes : []).map(normalizeLegacySmartNode).filter(Boolean);
+        lastSavedCanvas = structuredClone({...canvas, nodes});
         migrateSmartGroupImageMembers();
         canvas.connections = Array.isArray(canvas.connections) ? canvas.connections : [];
         nodes.forEach(n => {
@@ -6074,60 +6076,72 @@ async function loadCanvas(){
     } catch(e) { toast(tr('smart.toastCanvasFail')); }
 }
 function scheduleSave(){
+    if(!canvasId || !canvas) return;
+    canvasSaveDirty = true;
     clearTimeout(saveTimer);
+    saveTimer = null;
+    if(canvasSyncInFlight){
+        saveCanvasAgain = true;
+        return;
+    }
     saveTimer = setTimeout(saveCanvas, 450);
 }
-async function saveCanvas(){
-    if(!canvasId || !canvas) return;
+function saveCanvas(){
+    clearTimeout(saveTimer);
+    saveTimer = null;
+    if(!canvasId || !canvas) return Promise.resolve(false);
+    canvasSaveDirty = true;
     savePromptDraftForCurrent();
-    nodes.forEach(node => {
-        node.images = (node.images || []).map(img => mediaItemForStorage(stripImageGenerationMeta(img)));
-        if(node.runSettings) node.runSettings = settingsForStorage(node.runSettings);
-    });
-    canvas.nodes = nodes;
-    canvas.settings = settingsForStorage(canvasDefaultSmartSettings || initialSmartSettings);
-    canvas.viewport = {...viewport};
-    const storageCanvas = canvasForStorage();
-    canvasSyncInFlight = true;
+    if(canvasSyncInFlight){
+        saveCanvasAgain = true;
+        return canvasSyncInFlight;
+    }
+    canvasSyncInFlight = flushCanvasSaves().finally(() => { canvasSyncInFlight = null; });
+    return canvasSyncInFlight;
+}
+async function flushCanvasSaves(){
+    let conflicts = 0;
     try {
-        const res = await fetch(`/api/canvases/${encodeURIComponent(canvasId)}`, {
-            method:'PUT',
-            headers:{'Content-Type':'application/json'},
-            body:JSON.stringify({
-                title:storageCanvas.title || tr('smart.title'),
-                icon:storageCanvas.icon || 'sparkles',
-                nodes:storageCanvas.nodes || [],
-                connections:storageCanvas.connections || [],
-                viewport:storageCanvas.viewport || {x:0,y:0,scale:1},
-                logs:storageCanvas.logs || [],
-                settings:storageCanvas.settings,
-                base_updated_at:storageCanvas.updated_at || canvas.updated_at || 0,
-                client_id:smartClientId
-            })
-        });
-        if(res.ok){
-            const data = await res.json();
-            if(data.canvas && data.canvas.updated_at) canvas.updated_at = data.canvas.updated_at;
-        } else if(res.status === 409) {
-            // 冲突：别人先保存了。合并对方的状态（节点 id 合并、图片取并集，谁都不丢），
-            // 然后用对方最新的 updated_at 作为基底重存，把合并结果落盘——而不是直接覆盖对方。
-            const data = await res.json().catch(() => ({}));
-            const serverCanvas = data.detail?.canvas;
-            if(serverCanvas){
-                applyMergedServerCanvas(serverCanvas);
-                nodes.forEach(node => {
-                    node.images = (node.images || []).map(img => mediaItemForStorage(stripImageGenerationMeta(img)));
-                    if(node.runSettings) node.runSettings = settingsForStorage(node.runSettings);
-                });
-                canvas.nodes = nodes;
-            } else if(data.detail?.updated_at) {
-                canvas.updated_at = data.detail.updated_at;
+        do {
+            saveCanvasAgain = false;
+            canvas.nodes = nodes;
+            canvas.viewport = {...viewport};
+            const storageCanvas = canvasForStorage();
+            const res = await fetch(`/api/canvases/${encodeURIComponent(canvasId)}`, {
+                method:'PUT',
+                headers:{'Content-Type':'application/json'},
+                body:JSON.stringify({
+                    title:storageCanvas.title || tr('smart.title'),
+                    icon:storageCanvas.icon || 'sparkles',
+                    nodes:storageCanvas.nodes || [],
+                    connections:storageCanvas.connections || [],
+                    viewport:storageCanvas.viewport || {x:0,y:0,scale:1},
+                    logs:storageCanvas.logs || [],
+                    settings:storageCanvas.settings,
+                    base_updated_at:storageCanvas.updated_at || canvas.updated_at || 0,
+                    client_id:smartClientId
+                })
+            });
+            if(res.status === 409){
+                const data = await res.json();
+                if(++conflicts > 3 || !applyMergedServerCanvas(data.detail?.canvas)){
+                    throw new Error('Canvas save conflict could not be resolved');
+                }
+                saveCanvasAgain = true;
+                continue;
             }
-            clearTimeout(saveTimer);
-            saveTimer = setTimeout(saveCanvas, 300);
-        }
-    } catch(e) {} finally {
-        canvasSyncInFlight = false;
+            if(!res.ok) throw new Error('save failed');
+            const data = await res.json();
+            lastSavedCanvas = data.canvas;
+            canvas.updated_at = Number(lastSavedCanvas.updated_at);
+            conflicts = 0;
+        } while(saveCanvasAgain);
+        canvasSaveDirty = false;
+        return true;
+    } catch(e) {
+        console.error(e);
+        toast(tr('smart.toastCanvasSaveFail'));
+        return false;
     }
 }
 function imageMetaFromNode(node){
@@ -6227,6 +6241,45 @@ function createMinimaxNode(x, y, options={}){
     render();
     scheduleSave();
     return node;
+}
+function createSmartAngleNode(x, y, options={}){
+    if(!options.skipUndo) pushUndo();
+    const node = {id:uid('angle'), type:'smart-angle', x, y, images:[], ...CanvasAngle.defaults, created_at:Date.now()};
+    nodes.push(node);
+    if(options.select !== false){ selectedId = node.id; selectedIds = []; }
+    render();
+    scheduleSave();
+    return node;
+}
+function smartAngleInput(node){
+    return imageRefsOnly(workflowInputImagesFor(node))[0];
+}
+async function runSmartAngleNode(node){
+    if(!node || node.running) throw new Error(tr('canvas.generating'));
+    const ref = smartAngleInput(node);
+    const text = CanvasAngle.prompt(node, workflowInputNodesFor(node).map(n => textForNode(n)).filter(Boolean).join('\n'));
+    const ownerId = canvas?.id;
+    node.running = true;
+    node.runStartedAt = Date.now();
+    delete node.runFinishedAt;
+    render();
+    try {
+        const urls = await CanvasAngle.generate(node, ref, text, {
+            clientId:smartClientId, comfyName:comfyNameForRef, runLocal:runQueuedSmartComfyGenerate, request:fetch
+        });
+        const live = canvas?.id === ownerId && nodes.find(n => n.id === node.id);
+        if(!live) return [];
+        live.images = urls.map((url,i) => ({url, kind:'image', name:`angle-${i + 1}.png`, generatedResult:true}));
+        return live.images;
+    } finally {
+        const live = canvas?.id === ownerId && nodes.find(n => n.id === node.id);
+        if(live){
+            live.running = false;
+            live.runFinishedAt = Date.now();
+            render();
+            scheduleSave();
+        }
+    }
 }
 function createTripoNode(x, y, options={}){
     if(!options.skipUndo) pushUndo();
@@ -8941,6 +8994,7 @@ function smartMinimaxBodyHtml(node){
 }
 
 function nodeBodyHtml(node, layout){
+    if(node.type === 'smart-angle') return CanvasAngle.html(node);
     if(node.type === 'smart-minimax') return smartMinimaxBodyHtml(node);
     if(node.type === 'smart-tripo') return smartTripoBodyHtml(node);
     if(node.type === 'smart-group') return smartGroupBodyHtml(node);
@@ -9256,7 +9310,7 @@ function render(){
         .sort((a, b) => (isSmartGroupNode(a) ? 0 : 1) - (isSmartGroupNode(b) ? 0 : 1))
         .map(node => {
         const imgs = node.images || [];
-        const title = node.type === 'smart-group' ? (node.title === '万能分组' ? '智能分组' : (node.title || '智能分组')) : node.type === 'smart-prompt' ? 'Prompt' : node.type === 'smart-loop' ? 'Loop' : node.type === 'smart-minimax' ? 'MiniMax H3' : node.type === 'smart-tripo' ? 'Tripo 3D' : (imgs.length > 1 ? 'Group' : imgs.length ? 'Image' : escapeHtml(tr('smart.createImportNode')));
+        const title = node.type === 'smart-group' ? (node.title === '万能分组' ? '智能分组' : (node.title || '智能分组')) : node.type === 'smart-prompt' ? 'Prompt' : node.type === 'smart-loop' ? 'Loop' : node.type === 'smart-minimax' ? 'MiniMax H3' : node.type === 'smart-angle' ? tr('nav.angle') : node.type === 'smart-tripo' ? 'Tripo 3D' : (imgs.length > 1 ? 'Group' : imgs.length ? 'Image' : escapeHtml(tr('smart.createImportNode')));
         const scale = nodeScale(node);
         const layout = imageLayout(imgs, scale, node);
         const isPrompt = node.type === 'smart-prompt';
@@ -9274,8 +9328,8 @@ function render(){
         const isPending = ((node.pending || isQueued || isJimengPending) && imgs.length === 0);
         const body = nodeBodyHtml(node, layout);
         const deleteBtn = (isGroup || isMinimax) ? '' : `<button class="mini-x node-delete" type="button" title="${escapeHtml(tr('smart.deleteNode'))}"><i data-lucide="trash-2"></i></button>`;
-        const hint = isSmartGroup ? '双击添加 · 拖入归组 · 选中后生成' : isMinimax ? 'Timeline editing' : isTripo ? '图片/提示词连线输入 · 或节点内上传' : isPending ? escapeHtml(tr('smart.hintPending')) : (imgs.length > 1 ? escapeHtml(tr('smart.hintMulti')) : imgs.length ? escapeHtml(tr('smart.hintSingle')) : escapeHtml(tr('smart.hintEmpty')));
-        const html = `<div class="image-node ${isEmpty ? 'empty-node' : ''} ${isGroup ? 'group-node' : ''} ${isHistory ? 'history-group-node' : ''} ${isPrompt ? 'prompt-smart-node' : ''} ${isLoop ? 'loop-smart-node' : ''} ${isMinimax ? 'minimax-smart-node' : ''} ${isTripo ? 'tripo-smart-node' : ''} ${isSmartGroup ? 'smart-group-node' : ''} ${isCompactMember ? 'smart-group-member-node' : ''} ${isNodeSelected(node.id) ? 'selected' : ''} ${(dragState?.groupIds?.includes(node.id) || dragState?.id === node.id) ? 'dragging' : ''} ${node.running ? 'node-running' : ''} ${isPending ? 'node-pending' : ''}" data-id="${escapeHtml(node.id)}" style="left:${node.x || 0}px;top:${node.y || 0}px;width:${layout.width}px;height:${layout.height}px">
+        const hint = node.type === 'smart-angle' ? '' : isSmartGroup ? '双击添加 · 拖入归组 · 选中后生成' : isMinimax ? 'Timeline editing' : isTripo ? '图片/提示词连线输入 · 或节点内上传' : isPending ? escapeHtml(tr('smart.hintPending')) : (imgs.length > 1 ? escapeHtml(tr('smart.hintMulti')) : imgs.length ? escapeHtml(tr('smart.hintSingle')) : escapeHtml(tr('smart.hintEmpty')));
+        const html = `<div class="image-node ${node.type === 'smart-angle' ? 'angle-smart-node' : ''} ${isEmpty ? 'empty-node' : ''} ${isGroup ? 'group-node' : ''} ${isHistory ? 'history-group-node' : ''} ${isPrompt ? 'prompt-smart-node' : ''} ${isLoop ? 'loop-smart-node' : ''} ${isMinimax ? 'minimax-smart-node' : ''} ${isTripo ? 'tripo-smart-node' : ''} ${isSmartGroup ? 'smart-group-node' : ''} ${isCompactMember ? 'smart-group-member-node' : ''} ${isNodeSelected(node.id) ? 'selected' : ''} ${(dragState?.groupIds?.includes(node.id) || dragState?.id === node.id) ? 'dragging' : ''} ${node.running ? 'node-running' : ''} ${isPending ? 'node-pending' : ''}" data-id="${escapeHtml(node.id)}" style="left:${node.x || 0}px;top:${node.y || 0}px;width:${layout.width}px;height:${layout.height}px">
 
             <div class="node-head"><div class="node-title">${title}</div><div class="node-actions">${deleteBtn}</div></div>
             ${!isEmpty && !isGroup && !isMinimax ? `<div class="floating-node-actions"><button class="mini-x node-delete" type="button" title="${escapeHtml(tr('smart.deleteNode'))}"><i data-lucide="trash-2"></i></button></div>` : ''}
@@ -10402,7 +10456,7 @@ function updatePortDragVisual(){
     const fr = nodeRect(fromNode);
     const isOut = portDragState.fromPort === 'out';
     const fx = isOut ? fr.x + fr.width : fr.x;
-    const fy = Number.isFinite(portDragState.startY) ? portDragState.startY : fr.y + fr.height / 2;
+    const fy = fr.y + fr.height / 2;
     const tx = portDragState.currentWorld.x;
     const ty = portDragState.currentWorld.y;
     const dx = Math.max(50, Math.abs(tx - fx) * 0.45);
@@ -10487,6 +10541,11 @@ function bindNodeEvents(){
         if(nodeForControls?.type === 'smart-prompt') bindPromptNodeControls(el, nodeForControls);
         if(nodeForControls?.type === 'smart-loop') bindLoopNodeControls(el, nodeForControls);
         if(nodeForControls?.type === 'smart-minimax') bindMinimaxNodeControls(el, nodeForControls);
+        if(nodeForControls?.type === 'smart-angle'){
+            CanvasAngle.bind(el, nodeForControls, {ref:smartAngleInput(nodeForControls),
+                viewResult:nodeForControls.images?.length ? () => openImagePreview(nodeForControls.id) : null,
+                undo:pushUndo, save:scheduleSave, run:() => runSmartAngleNode(nodeForControls).catch(e => toast(e.message))});
+        }
         if(nodeForControls?.type === 'smart-tripo') bindTripoNodeControls(el, nodeForControls);
         if(nodeForControls?.type === 'smart-group') {
             el.ondblclick = e => {
@@ -10808,21 +10867,6 @@ function bindNodeEvents(){
             capturePendingUndo();
         };
         el.querySelectorAll('.node-port').forEach(port => {
-            // 端口是固定在边缘中点的大热区：鼠标进入时圆钮二维吸附到鼠标位置（--dot-x/--dot-y），离开恢复边缘中点
-            port.addEventListener('mousemove', e => {
-                const r = port.getBoundingClientRect();
-                if(!r.width || !r.height) return;
-                const scaleX = r.width / (port.offsetWidth || 1) || 1;
-                const scaleY = r.height / (port.offsetHeight || 1) || 1;
-                const x = (e.clientX - r.left) / scaleX;
-                const y = (e.clientY - r.top) / scaleY;
-                port.style.setProperty('--dot-x', `${Math.max(10, Math.min((port.offsetWidth || 56) - 10, x))}px`);
-                port.style.setProperty('--dot-y', `${Math.max(10, Math.min((port.offsetHeight || 44) - 10, y))}px`);
-            });
-            port.addEventListener('mouseleave', () => {
-                port.style.removeProperty('--dot-x');
-                port.style.removeProperty('--dot-y');
-            });
             port.addEventListener('mousedown', e => {
                 if(e.button !== 0) return;
                 e.preventDefault(); e.stopPropagation();
@@ -10831,7 +10875,6 @@ function bindNodeEvents(){
                 portDragState = {
                     fromId:id,
                     fromPort:portType,
-                    startY:p.y,
                     currentWorld:p,
                     hoverTargetId:'',
                     hoverPort:'',
@@ -10878,6 +10921,8 @@ function canAutoConnectDraggedNode(sourceNode, targetNode){
     if(!sourceNode || !targetNode || sourceNode.id === targetNode.id) return false;
     if(isHistoryGroupNode(sourceNode) || isHistoryGroupNode(targetNode)) return false;
     if(isSmartGroupNode(targetNode)) return false;
+    if(targetNode.type === 'smart-angle') return isSmartImageNode(sourceNode) || ['smart-angle','smart-prompt','smart-loop','smart-group'].includes(sourceNode.type);
+    if(sourceNode.type === 'smart-angle') return isSmartImageNode(targetNode) || ['smart-loop','smart-prompt'].includes(targetNode.type);
     if(isSmartImageNode(sourceNode)) return isSmartImageNode(targetNode) || targetNode.type === 'smart-loop' || targetNode.type === 'smart-prompt';
     if(sourceNode.type === 'smart-prompt') return isSmartImageNode(targetNode) || targetNode.type === 'smart-loop';
     if(sourceNode.type === 'smart-loop') return isSmartImageNode(targetNode);
@@ -14767,7 +14812,7 @@ function connectInputNode(fromId, toId){
     if(to.type === 'smart-loop'){
         const groupImages = isSmartGroupNode(from) ? imagesForNode(from).filter(img => img?.url) : [];
         const groupPrompts = isSmartGroupNode(from) ? promptTextItemsForNode(from).filter(Boolean) : [];
-        const looksImage = isSmartImageNode(from) || groupImages.length > 0 || (from.type === 'smart-loop' && from.imageInput);
+        const looksImage = isSmartImageNode(from) || from.type === 'smart-angle' || groupImages.length > 0 || (from.type === 'smart-loop' && from.imageInput);
         const looksPrompt = from.type === 'smart-prompt' || groupPrompts.length > 0 || (from.type === 'smart-loop' && from.showPrompt);
         if(looksImage && !to.imageInput) to.imageInput = true;
         if(looksPrompt && !to.showPrompt) to.showPrompt = true;
@@ -16984,6 +17029,7 @@ function runSmartCascadeFromLoop(loopId){
 }
 async function runGeneration(){
     const node = selectedNode();
+    if(node?.type === 'smart-angle') return runSmartAngleNode(node).catch(e => toast(e.message));
     if(node?.type === 'smart-minimax') return runMinimaxNode(node.id);
     const request = buildPromptRequest(node, null, true, smartLoopContext);
     const prompt = request.prompt.trim();
@@ -17507,7 +17553,7 @@ async function runComfyEdit(node, prompt, refs, pendingNode, meta){
     scheduleSave();
 }
 async function comfyNameForRef(ref){
-    const localRef = String(ref?.url || '').startsWith('/assets/');
+    const localRef = /^\/(?:assets|api\/storage-files\/(?:upload|local))\//.test(ref?.url || '');
     if(ref.comfy_name && !localRef) return ref.comfy_name;
     const response = await fetch(ref.url);
     if(!response.ok) throw new Error(`无法读取参考素材「${ref.name || ref.url}」（HTTP ${response.status}）`);
@@ -18389,6 +18435,7 @@ function createNodeFromMenu(type){
     if(type === 'prompt') created = createPromptNode(p.x - 158, p.y - 97);
     else if(type === 'loop') created = createLoopNode(p.x - 135, p.y - 95);
     else if(type === 'minimax') created = createMinimaxNode(p.x - 520, p.y - 320);
+    else if(type === 'angle') created = createSmartAngleNode(p.x - 155, p.y - 145);
     else if(type === 'tripo') created = createTripoNode(p.x - 210, p.y - 300);
     else created = createImageNodeAt(p);
     createMenuGroupId = groupId;

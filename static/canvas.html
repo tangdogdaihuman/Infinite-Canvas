@@ -23,9 +23,12 @@
     <script src="/static/vendor/js/lucide.js?v=2026.08.04.1786152768"></script>
     <script src="/static/js/theme.js?v=2026.08.04.1786152768"></script>
     <script src="/static/js/touch-mouse.js?v=2026.08.04.1786152768"></script>
-    <script src="/static/js/i18n.js?v=2026.08.04.1786152768"></script>
-    <link rel="stylesheet" href="/static/css/canvas.css?v=2026.08.04.1789054712">
+    <script src="/static/js/i18n.js?v=2026.08.04.1796204510"></script>
+    <link rel="stylesheet" href="/static/css/angle-node.css?v=2026.08.04.1796653096">
+    <link rel="stylesheet" href="/static/css/canvas.css?v=2026.08.04.1796653096">
     <link rel="stylesheet" href="/static/css/theme.css?v=2026.08.04.1786152768">
+    <link rel="stylesheet" href="/static/css/canvas-agent.css?v=2026.08.04.1796652873">
+    <link rel="stylesheet" href="/static/css/studio-ui.css?v=2026.08.04.1796652864">
 </head>
 <body>
     <div id="shell" class="shell no-canvas">
@@ -46,6 +49,7 @@
                     <button class="tool-btn" onclick="addLoopNode()"><i data-lucide="repeat-2" class="w-4 h-4"></i><span data-i18n="canvas.loop">循环</span></button>
                     <button class="tool-btn" onclick="addLLMNode()"><i data-lucide="message-square-text" class="w-4 h-4"></i>LLM</button>
                     <button class="tool-btn" onclick="addGeneratorNode()"><i data-lucide="wand-sparkles" class="w-4 h-4"></i><span data-i18n="canvas.apiGenerate">API生成</span></button>
+                    <button class="tool-btn" onclick="addAngleNode()"><i data-lucide="aperture" class="w-4 h-4"></i><span data-i18n="nav.angle">角度控制</span></button>
                     <button class="tool-btn" onclick="addMsGenNode()"><i data-lucide="cloud-lightning" class="w-4 h-4"></i><span data-i18n="canvas.msGenerate">MS生成</span></button>
                     <button class="tool-btn" onclick="addTripoNode()"><i data-lucide="box" class="w-4 h-4"></i><span>Tripo 3D</span></button>
                     <button class="tool-btn" onclick="addVideoNode()"><i data-lucide="clapperboard" class="w-4 h-4"></i><span data-i18n="canvas.videoGenerate">视频生成</span></button>
@@ -79,6 +83,7 @@
                 <button class="menu-btn" onclick="menuAdd('llm')"><i data-lucide="message-square-text" class="w-4 h-4"></i><span data-i18n="canvas.llmNode">LLM 节点</span></button>
                 <button class="menu-btn" onclick="menuAdd('generator')"><i data-lucide="wand-sparkles" class="w-4 h-4"></i><span data-i18n="canvas.apiGenerate">API生成</span></button>
                 <button class="menu-btn" onclick="menuAdd('midjourney')"><i data-lucide="panel-top" class="w-4 h-4"></i><span>Midjourney</span></button>
+                <button class="menu-btn" onclick="menuAdd('angle')"><i data-lucide="aperture" class="w-4 h-4"></i><span data-i18n="nav.angle">角度控制</span></button>
                 <button class="menu-btn" onclick="menuAdd('msgen')"><i data-lucide="cloud-lightning" class="w-4 h-4"></i><span data-i18n="canvas.modelscopeGenerate">Modelscope生成</span></button>
                 <button class="menu-btn" onclick="menuAdd('tripo')"><i data-lucide="box" class="w-4 h-4"></i><span>Tripo 3D</span></button>
                 <button class="menu-btn" onclick="menuAdd('video')"><i data-lucide="clapperboard" class="w-4 h-4"></i><span data-i18n="canvas.videoGenerateNode">视频生成</span></button>
@@ -361,10 +366,15 @@
     </div>
 
     <script src="/static/js/ltx-director-timeline.js?v=2026.08.04.1786152768"></script>
-    <script src="/static/js/tripo-common.js?v=2026.08.04.1790071040"></script>
-    <script src="/static/js/tripo/preview-modal.js?v=2026.08.04.1790107833"></script>
-    <script src="/static/js/tripo/capability-actions.js?v=2026.08.04.1790108173"></script>
-    <script src="/static/js/tripo/task-center.js?v=2026.08.04.1790104667"></script>
-    <script src="/static/js/canvas.js?v=2026.08.04.1790106814"></script>
+    <script src="/static/js/tripo-common.js?v=2026.08.04.1796487504"></script>
+    <script src="/static/js/tripo/preview-modal.js?v=2026.08.04.1796204370"></script>
+    <script src="/static/js/tripo/capability-actions.js?v=2026.08.04.1796204399"></script>
+    <script src="/static/js/tripo/task-center.js?v=2026.08.04.1796204453"></script>
+    <script src="/static/js/angle-node.js?v=2026.08.04.1796652579"></script>
+    <script src="/static/js/canvas-sync.js?v=2026.08.04.1796487559"></script>
+    <script src="/static/js/canvas.js?v=2026.08.04.1796653096"></script>
+    <script src="/static/js/canvas-agent-bridge.js?v=2026.08.04.1796652567"></script>
+    <script src="/static/js/canvas-agent-classic.js?v=2026.08.04.1796652479"></script>
+    <script src="/static/js/canvas-agent-panel.js?v=2026.08.04.1796652939"></script>
 </body>
 </html>
