@@ -2,6 +2,18 @@
 (() => {
     'use strict';
     const geometry = {x:'number:-1000000:1000000', y:'number:-1000000:1000000'};
+    const createArgs = ['type','fields','x','y'];
+    const linkArgs = ['from','to','fromPort','toPort'];
+    const mutationArgs = {
+        create_node:createArgs, build_graph:['nodes','connections'], update_node:['id','fields'], update_nodes:['updates'],
+        arrange_nodes:['ids','scope'], connect_nodes:linkArgs, disconnect_nodes:linkArgs, delete_node:['id'],
+        duplicate_node:['id'], run_node:['id','cascade'], use_node_control:['id','control','value'], undo:[]
+    };
+    function checkKeys(args, keys, allowCanvasId=false){
+        if(!args || typeof args !== 'object' || Array.isArray(args)) throw Error('工具参数应为对象');
+        const unknown = Object.keys(args).find(key => !(allowCanvasId && key === 'canvasId') && !keys.includes(key));
+        if(unknown !== undefined) throw Error(`不支持参数 ${unknown.slice(0,80)}`);
+    }
     const tripo = {
         tripoMode:'text|image|multiview', tripoModelVersion:'option', tripoPrompt:'text',
         tripoTexture:'boolean', tripoPbr:'boolean', tripoQuad:'boolean', tripoOrtho:'boolean',
@@ -10,7 +22,7 @@
     };
     const loop = {
         count:'integer:1:100', mode:'serial|parallel', imageInput:'boolean', showPrompt:'boolean',
-        loopStart:'integer:1:10000', imageBatchSize:'integer:1:100', variablePrompt:'text'
+        loopStart:'integer:1:9999', imageBatchSize:'integer:1:100', variablePrompt:'text'
     };
     const localMedia = /^\/(?:assets\/|output\/|api\/storage-files\/(?:upload|generated|local)\/)/;
     function mediaUrl(value){
@@ -20,6 +32,19 @@
             return url.origin === location.origin && localMedia.test(decodeURIComponent(url.pathname)) &&
                 !decodeURIComponent(url.pathname).split('/').some(part => part === '..') ? url.pathname : '';
         } catch { return ''; }
+    }
+    function runMessageForAgent(error){
+        let message = String(error?.message || error || '').trim();
+        if(message.startsWith('{')){
+            try {
+                const data = JSON.parse(message);
+                message = [data.detail, data.error?.message, data.error, data.message].find(item => typeof item === 'string') || '';
+            } catch { message = ''; }
+        }
+        if(!message || /<\s*(?:!doctype|html|body|head)\b|\b(?:authorization|bearer|api[_ -]?key|access[_ -]?token)\s*[:= ]\s*["']?[\w./+=-]{8,}|\bsk-[\w-]{12,}/i.test(message)){
+            return '节点调用失败，请在节点的运行记录中查看详情';
+        }
+        return message.split(/\r?\n/)[0].slice(0, 240);
     }
     function checkedValue(key, rule, value){
         let valid = false;
@@ -55,10 +80,107 @@
                 return [key,checkedValue(key, rules[key], value)];
             }));
         }
-        function nodeById(id){
-            const node = adapter.nodes().find(item => item.id === id);
+        function indexNodes(nodes){
+            const byId = new Map();
+            for(const node of nodes) byId.set(node.id,byId.has(node.id) ? null : node);
+            return byId;
+        }
+        function nodeById(id, byId=indexNodes(adapter.nodes())){
+            if(typeof id !== 'string' || !id.trim()) throw Error('请提供节点 ID');
+            const node = byId.get(id);
+            if(node === null) throw Error('画布中有多个相同 ID 的节点，无法确定目标');
             if(!node) throw Error('画布中没有这个节点');
             return node;
+        }
+        function prepareCreate(args, origin){
+            if(typeof args?.type !== 'string' || !Object.hasOwn(adapter.types, args.type)) throw Error('此画布不支持该节点类型');
+            const fields = clean(args.type, args.fields === undefined ? {} : args.fields);
+            const x = checkedValue('x', geometry.x, args.x === undefined ? fields.x ?? origin.x : args.x);
+            const y = checkedValue('y', geometry.y, args.y === undefined ? fields.y ?? origin.y : args.y);
+            delete fields.x;
+            delete fields.y;
+            return {type:args.type, x, y, fields};
+        }
+        function buildGraph({nodes:specs=[], connections:edges=[]}){
+            if(!Array.isArray(specs) || specs.length > 100 || !Array.isArray(edges) || edges.length > 200 || !(specs.length || edges.length)){
+                throw Error('请提供要新建的节点或连线，每批最多 100 个节点、200 条连线');
+            }
+            const liveNodes = adapter.nodes();
+            const existing = indexNodes(liveNodes);
+            const newIds = new Set();
+            const refs = new Map();
+            const origin = adapter.center();
+            let nextX = origin.x, nextY = origin.y, rowHeight = 0;
+            for(const [index,spec] of specs.entries()){
+                try {
+                    checkKeys(spec,['ref',...createArgs]);
+                    const ref = spec?.ref;
+                    if(typeof ref !== 'string' || !ref.trim() || ref.length > 80 || refs.has(ref) || existing.has(ref)){
+                        throw Error('ref 需要 1 至 80 个字符，且不能与已有节点 ID 或本批其他 ref 重名');
+                    }
+                    const {type,x,y,fields} = prepareCreate(spec, {x:nextX,y:nextY});
+                    const node = adapter.makeNode(type,x,y,fields);
+                    if(existing.has(node.id) || newIds.has(node.id)) throw Error('新节点 ID 有冲突，请重试');
+                    newIds.add(node.id);
+                    refs.set(ref,node);
+                    const {width,height} = adapter.size(node);
+                    nextX += width + 100;
+                    rowHeight = Math.max(rowHeight,height);
+                    if((index + 1) % 4 === 0){ nextX = origin.x; nextY += rowHeight + 80; rowHeight = 0; }
+                } catch(error){ throw Error(`nodes[${index}]：${error.message}`); }
+            }
+            const requested = edges.map((edge,index) => {
+                try { checkKeys(edge,['from','to']); }
+                catch(error){ throw Error(`connections[${index}]：${error.message}`); }
+                if(existing.get(edge.from) === null || existing.get(edge.to) === null){
+                    throw Error(`connections[${index}] 引用了重复的节点 ID，无法确定目标`);
+                }
+                const from = (refs.get(edge?.from) || existing.get(edge?.from))?.id;
+                const to = (refs.get(edge?.to) || existing.get(edge?.to))?.id;
+                if(!from || !to || from === to) throw Error(`connections[${index}] 需要不同的有效节点 ID 或 ref`);
+                return {from,to};
+            });
+            const created = [...refs.values()];
+            // Connection rules may also populate an output, enable a loop input or resize its node.
+            // Run them synchronously on copies before publishing any changes or touching undo history.
+            const targets = new Set(requested.map(link => link.to));
+            const drafts = liveNodes.map(node => targets.has(node.id) ? {...node} : node);
+            const links = adapter.connections().slice();
+            const originalCount = links.length;
+            adapter.withDraftGraph([...drafts,...created],links, () => {
+                for(const [index,{from,to}] of requested.entries()){
+                    if(links.some(link => adapter.buildLinkMatches(link,from,to))) continue;
+                    if(!adapter.addDraftLink(from,to)) throw Error(`connections[${index}]：编辑器不支持这两个节点的连线`);
+                }
+                if(adapter.finishDraftLinks) adapter.finishDraftLinks(links.slice(originalCount));
+            });
+            const appended = links.slice(originalCount);
+            if(created.length || appended.length){
+                adapter.beforeEdit();
+                for(const [index,draft] of drafts.entries()){
+                    const live = liveNodes[index];
+                    if(live === draft) continue;
+                    for(const key of Object.keys(live)) if(!Object.hasOwn(draft,key)) delete live[key];
+                    Object.assign(live,draft);
+                }
+                liveNodes.push(...created);
+                adapter.appendLinks(appended);
+            }
+            return {created:created.length, connected:appended.length, nodes:[...refs].map(([ref,{id}]) => ({ref,id})),
+                node_ids:created.map(node => node.id), requested};
+        }
+        function prepareUpdate(change, byId){
+            const node = nodeById(change?.id,byId);
+            const fields = clean(node.type || adapter.defaultType, change.fields);
+            if(!Object.keys(fields).length) throw Error('请提供要修改的字段');
+            return {node,fields};
+        }
+        function applyUpdates(changes){
+            adapter.beforeEdit();
+            // Group movement carries its members. Apply explicit member coordinates last.
+            if(changes.length > 1) changes.sort((a,b) => Number(adapter.isGroup(b.node)) - Number(adapter.isGroup(a.node)));
+            if(adapter.updateMany) adapter.updateMany(changes);
+            else for(const {node,fields} of changes) adapter.update(node, fields);
         }
         function controlLabel(el){
             const label = el.getAttribute('aria-label') || el.title || el.labels?.[0]?.innerText ||
@@ -103,7 +225,7 @@
                 if(type === 'number' || type === 'range') Object.assign(info, {min:el.min, max:el.max, step:el.step});
                 return info;
             });
-            return {id:node.id, total:all.length, offset, controls:page};
+            return {id:node.id, total:all.length, offset, next_offset:offset+page.length < all.length ? offset+page.length : null, controls:page};
         }
         function useControl(node, args){
             const item = controls.get(args.control);
@@ -139,20 +261,29 @@
         }
         function summary(node, detail=false){
             const result = {id:node.id, type:node.type || adapter.defaultType, x:node.x, y:node.y};
+            if(adapter.size) result.bounds = adapter.size(node);
+            if(adapter.isGroup(node) && Array.isArray(node.items)){
+                result.member_count = node.items.length;
+                result.member_ids = node.items.slice(0, detail ? 80 : 20);
+            }
             if(node.running || node.pending) result.running = true;
             if(node.runStatus) result.runStatus = String(node.runStatus).slice(0, 80);
-            if(node.runError) result.runError = String(node.runError).slice(0, 300);
-            const values = adapter.values(node);
-            const fields = detail ? Object.keys(fieldsFor(result.type)) : ['title','text','promptDraftText','name','url'];
+            if(node.runError) result.runError = runMessageForAgent(node.runError);
+            const values = adapter.values(node, detail);
+            const shortFields = ['title','text','promptDraftText','name','url'];
+            const fields = detail ? new Set([...shortFields, ...Object.keys(fieldsFor(result.type)), 'runPrompt','outputText']) : shortFields;
             for(const field of fields){
                 const value = values[field];
                 if(field === 'url'){
                     if(mediaUrl(value)) result.url = mediaUrl(value);
-                } else if(typeof value === 'string') result[field] = value.slice(0, detail ? 2000 : 100);
+                } else if(typeof value === 'string'){
+                    const limit = detail ? (field === 'outputText' ? 4000 : 2000) : 100;
+                    result[field] = value.slice(0,limit);
+                    if(detail && value.length > limit) (result.truncated_fields ||= []).push(field);
+                }
                 else if(typeof value === 'boolean' || Number.isFinite(value)) result[field] = value;
             }
             if(detail){
-                if(typeof node.outputText === 'string') result.outputText = node.outputText.slice(0, 4000);
                 const media = [node.tripoResult?.model, node.tripoResult?.preview];
                 for(const collection of [node.images, node.generatedOutputs]){
                     if(Array.isArray(collection)) media.push(...collection.slice(-20).map(item => item?.url || item));
@@ -162,63 +293,190 @@
             }
             return result;
         }
-        function describe({id,offset=0,limit=40}={}){
+        function locationInfo(){
             const current = adapter.canvas();
             if(!current?.id) throw Error('请先打开画布');
-            if(id) return {id:current.id, kind:adapter.kind, node:summary(nodeById(id), true)};
+            return {id:current.id, kind:adapter.kind};
+        }
+        function pageRange({offset=0,limit=40}){
+            if(!Number.isSafeInteger(offset) || offset < 0 || !Number.isInteger(limit) || limit < 1 || limit > 100){
+                throw Error('offset 需要是非负整数，limit 需要是 1 至 100 的整数');
+            }
+            return {offset,limit};
+        }
+        function overview({includeTypes=true}={}){
             const all = adapter.nodes();
-            const start = Math.max(0, Math.floor(Number(offset) || 0));
-            const page = all.slice(start, start + Math.max(1, Math.min(100, Math.floor(Number(limit) || 40))));
-            const visible = new Set(page.map(node => node.id));
-            const links = adapter.connections().filter(link => visible.has(link.from) || visible.has(link.to));
-            return {
-                id:current.id, title:current.title, kind:adapter.kind, selected:adapter.selected(),
-                types:adapter.types, commonFields:geometry, ports:{fromPort:'out', toPort:'in'},
-                inspectOptions:'id: read one node; offset/limit: page nodes. Use list_node_controls to inspect native controls.',
-                totalNodes:all.length, offset:start, nodes:page.map(node => summary(node)),
-                totalConnections:adapter.connections().length,
-                connections:links.slice(0, 200).map(({from,to,kind}) => ({from,to,kind})),
+            const selected = adapter.selected();
+            const result = {
+                ...locationInfo(), title:adapter.canvas().title, totalNodes:all.length, totalConnections:adapter.connections().length,
+                selected:selected.slice(0,32), selected_count:selected.length,
+                ...(adapter.viewport ? {viewport:adapter.viewport()} : {}),
+                node_types:Object.keys(adapter.types)
             };
+            if(includeTypes){
+                const preferred = new Set(selected.slice(0,8));
+                const preview = preferred.size ? [...all.filter(node => preferred.has(node.id)), ...all.slice(0,8).filter(node => !preferred.has(node.id))].slice(0,8) : all.slice(0,8);
+                Object.assign(result,{types:adapter.types, commonFields:geometry, ports:{fromPort:'out',toPort:'in'},
+                    nodes:preview.map(node => summary(node))});
+            }
+            return result;
+        }
+        function textFields(type){
+            const fields = Object.entries(fieldsFor(type)).filter(([,rule]) => rule === 'text').map(([key]) => key);
+            return new Set(['title','name','text','promptDraftText','outputText','runPrompt',...fields]);
+        }
+        function readText(node,field,offset=0){
+            if(!textFields(node.type || adapter.defaultType).has(field)) throw Error('请选择节点公开的文本字段');
+            const value = adapter.values(node,false)[field];
+            if(typeof value !== 'string') throw Error('此节点没有该文本字段');
+            if(!Number.isSafeInteger(offset) || offset < 0 || offset > value.length) throw Error('text_offset 超出文本范围');
+            let end = Math.min(offset+3000,value.length);
+            if(end < value.length && /[\uD800-\uDBFF]/.test(value[end-1]) && /[\uDC00-\uDFFF]/.test(value[end])) end--;
+            return {node_id:node.id,field,text_offset:offset,text:value.slice(offset,end),
+                total_length:value.length,next_text_offset:end < value.length ? end : null};
+        }
+        function describe(args={}){
+            const info = locationInfo();
+            if(args.id !== undefined){
+                const node = nodeById(args.id);
+                if(args.field !== undefined) return {...info,...readText(node,args.field,args.text_offset)};
+                if(args.text_offset !== undefined) throw Error('读取后续文本需要指定 field');
+                return {...info,node:summary(node,true)};
+            }
+            if(args.field !== undefined || args.text_offset !== undefined) throw Error('读取特定字段需要提供节点 ID 和 field');
+            const {offset,limit} = pageRange(args);
+            const {query='',type,group_id,selected_only=false} = args;
+            if(typeof query !== 'string' || query.length > 256 || typeof selected_only !== 'boolean' || (type !== undefined && typeof type !== 'string')){
+                throw Error('请提供有效的查询条件');
+            }
+            const term = query.trim().toLowerCase();
+            let members;
+            if(group_id !== undefined){
+                const group = nodeById(group_id);
+                if(!adapter.isGroup(group)) throw Error('group_id 必须是分组节点 ID');
+                members = new Set(group.items || []);
+            }
+            const selected = selected_only ? new Set(adapter.selected()) : null;
+            const all = adapter.nodes();
+            const page = [];
+            let count = 0;
+            for(const node of all){
+                const nodeType = node.type || adapter.defaultType;
+                if((type && type !== nodeType) || (members && !members.has(node.id)) || (selected && !selected.has(node.id))) continue;
+                let match;
+                if(term && ![node.id,nodeType].some(value => String(value || '').toLowerCase().includes(term))){
+                    const values = adapter.values(node,false);
+                    for(const field of textFields(nodeType)){
+                        if(typeof values[field] !== 'string') continue;
+                        const index = values[field].toLowerCase().indexOf(term);
+                        if(index < 0) continue;
+                        match = {field,excerpt:values[field].slice(Math.max(0,index-36),index+term.length+36)};
+                        break;
+                    }
+                    if(!match) continue;
+                }
+                if(count >= offset && page.length < limit) page.push({...summary(node), ...(match ? {match} : {})});
+                count++;
+            }
+            return {...info, totalNodes:all.length, matchedNodes:count, offset, next_offset:offset+page.length < count ? offset+page.length : null,
+                nodes:page, ...(type && Object.hasOwn(adapter.types,type) ? {editableFields:fieldsFor(type)} : {}),
+                ...(adapter.viewport ? {viewport:adapter.viewport()} : {})};
+        }
+        function listConnections(args){
+            const {offset,limit} = pageRange(args);
+            const {node_id,direction='both'} = args;
+            if(!['both','incoming','outgoing'].includes(direction) || (direction !== 'both' && node_id === undefined)) throw Error('按方向筛选连线需要指定节点和有效的 direction');
+            if(node_id !== undefined) nodeById(node_id);
+            const all = adapter.connections();
+            const matches = node_id === undefined ? all : all.filter(link =>
+                (direction !== 'incoming' && link.from === node_id) || (direction !== 'outgoing' && link.to === node_id));
+            const connections = matches.slice(offset,offset+limit).map(({from,to,kind}) => ({from,to,...(kind ? {kind} : {})}));
+            const next = offset+connections.length;
+            return {...locationInfo(), totalConnections:all.length, matchedConnections:matches.length, offset,
+                next_offset:next < matches.length ? next : null, connections};
         }
         async function execute(name, args={}){
+            if(Object.hasOwn(mutationArgs,name)) checkKeys(args,mutationArgs[name],true);
             const id = adapter.canvas()?.id;
-            if(!id || (args.canvasId && args.canvasId !== id)) throw Error('当前画布已经切换，请重新读取画布');
+            if(!id || (args.canvasId !== undefined && args.canvasId !== id)) throw Error('当前画布已经切换，请重新读取画布');
             if(name === 'inspect_canvas') return describe(args);
+            if(name === 'list_connections') return listConnections(args);
             if(name === 'list_node_controls') return listControls(nodeById(args.id), args);
             if(name === 'use_node_control'){
                 const type = useControl(nodeById(args.id), args);
                 if(type !== 'button'){
-                    if(adapter.canvas()?.id !== id || !await adapter.save()) throw Error('控件已修改，请检查当前画布的保存状态');
+                    if(adapter.canvas()?.id !== id || !await adapter.save() || adapter.canvas()?.id !== id) throw Error('控件已修改，请检查当前画布的保存状态');
                 }
                 return {ok:true, canvasId:id, action:name, status:type === 'button' ? 'dispatched' : 'saved', id:args.id};
             }
             let affected;
-            let run = false;
+            let updatedIds;
+            let built;
+            let runReceipt;
             switch(name){
                 case 'create_node': {
-                    if(!Object.hasOwn(adapter.types, args.type)) throw Error('此画布不支持该节点类型');
-                    const fields = clean(args.type, args.fields ?? {});
-                    const origin = adapter.center();
-                    const x = checkedValue('x', geometry.x, args.x ?? fields.x ?? origin.x);
-                    const y = checkedValue('y', geometry.y, args.y ?? fields.y ?? origin.y);
-                    delete fields.x;
-                    delete fields.y;
-                    affected = adapter.create(args.type, x, y);
+                    const {type,x,y,fields} = prepareCreate(args,adapter.center());
+                    affected = adapter.create(type, x, y);
                     adapter.update(affected, fields);
                     break;
                 }
+                case 'build_graph':
+                    built = buildGraph(args);
+                    break;
                 case 'update_node': {
-                    affected = nodeById(args.id);
-                    const fields = clean(affected.type || adapter.defaultType, args.fields);
-                    if(!Object.keys(fields).length) throw Error('请提供要修改的字段');
+                    const change = prepareUpdate(args);
+                    affected = change.node;
+                    applyUpdates([change]);
+                    break;
+                }
+                case 'update_nodes': {
+                    if(!Array.isArray(args.updates) || !args.updates.length || args.updates.length > 150) throw Error('updates 应包含 1 至 150 个节点');
+                    const seen = new Set();
+                    const byId = indexNodes(adapter.nodes());
+                    const changes = args.updates.map((change,index) => {
+                        try {
+                            checkKeys(change,mutationArgs.update_node);
+                            const prepared = prepareUpdate(change,byId);
+                            if(seen.has(prepared.node.id)) throw Error('同一批中节点 ID 不可重复');
+                            seen.add(prepared.node.id);
+                            return prepared;
+                        } catch(error){
+                            throw Error(`updates[${index}]：${error.message}`);
+                        }
+                    });
+                    updatedIds = changes.map(({node}) => node.id);
+                    applyUpdates(changes);
+                    break;
+                }
+                case 'arrange_nodes': {
+                    if(args.scope !== undefined && args.scope !== 'all' && args.scope !== 'selected'){
+                        throw Error('请选择 all 或 selected 排版范围');
+                    }
+                    let requested;
+                    if(args.ids !== undefined){
+                        if(args.scope !== undefined) throw Error('请只提供 scope 或 ids 中的一项');
+                        if(!Array.isArray(args.ids) || args.ids.length < 2 || args.ids.length > 150 ||
+                            new Set(args.ids).size !== args.ids.length){
+                            throw Error('请指定 2 至 150 个不重复的节点 ID');
+                        }
+                        requested = args.ids;
+                    } else {
+                        requested = args.scope === 'all' ? adapter.nodes().map(node => node.id) : adapter.selected();
+                    }
+                    const byId = indexNodes(adapter.nodes());
+                    for(const nodeId of requested) nodeById(nodeId,byId);
+                    const layout = adapter.arrangeAtoms(requested);
+                    if(layout.ids.length < 2) throw Error('请指定或选中至少两个独立节点或分组');
                     adapter.beforeEdit();
-                    adapter.update(affected, fields);
+                    adapter.arrange(layout);
+                    updatedIds = layout.ids;
                     break;
                 }
                 case 'connect_nodes':
                 case 'disconnect_nodes': {
                     const from = nodeById(args.from), to = nodeById(args.to);
-                    if(from === to || (args.fromPort && args.fromPort !== 'out') || (args.toPort && args.toPort !== 'in')) throw Error('连线需要两个不同节点的输出和输入端口');
+                    if(from === to || (args.fromPort !== undefined && args.fromPort !== 'out') ||
+                        (args.toPort !== undefined && args.toPort !== 'in')) throw Error('连线需要两个不同节点的输出和输入端口');
                     if(name === 'connect_nodes') adapter.connect(from, to);
                     else adapter.disconnect(from, to);
                     break;
@@ -230,9 +488,15 @@
                     affected = adapter.duplicate(nodeById(args.id));
                     break;
                 case 'run_node':
+                    if(args.cascade !== undefined && typeof args.cascade !== 'boolean') throw Error('cascade 应为布尔值');
                     affected = nodeById(args.id);
-                    await adapter.run(affected, args.cascade === true);
-                    run = true;
+                    try {
+                        const receipt = await adapter.run(affected, args.cascade === true);
+                        runReceipt = receipt?.run ? receipt : {run:'completed'};
+                    } catch(error){
+                        if(!error?.canvasRunReceipt) throw new Error(runMessageForAgent(error));
+                        runReceipt = error.canvasRunReceipt;
+                    }
                     break;
                 case 'undo':
                     adapter.undo();
@@ -240,14 +504,35 @@
                 default: throw Error('未知画布工具');
             }
             if(adapter.canvas()?.id !== id) throw Error('操作期间切换了画布，请重新读取画布');
-            if(!run) adapter.refresh();
-            const saved = await adapter.save();
-            if(!saved) throw Error('画布保存失败，修改可能仍在当前页面。请检查连接后保存。');
+            if(!built || built.created || built.connected){
+                if(!runReceipt) adapter.refresh();
+                const saved = await adapter.save();
+                if(!saved) throw Error('画布保存失败，修改可能仍在当前页面。请检查连接后保存。');
+            }
             if(adapter.canvas()?.id !== id) throw Error('画布已经切换，请重新读取画布');
+            if(built){
+                const {requested,...receipt} = built;
+                const liveIds = new Set(adapter.nodes().map(node => node.id));
+                const links = adapter.connections();
+                if(built.node_ids.some(nodeId => !liveIds.has(nodeId)) ||
+                    requested.some(({from,to}) => !links.some(link => adapter.buildLinkMatches(link,from,to)))){
+                    throw Error('保存时节点或连线已变更，请重新读取画布核对结果');
+                }
+                return {ok:true, canvasId:id, action:name, ...receipt};
+            }
+            if(updatedIds){
+                const liveIds = new Set(adapter.nodes().map(node => node.id));
+                if(updatedIds.some(nodeId => !liveIds.has(nodeId))) throw Error('保存时部分节点已被移除，请重新读取画布核对结果');
+                return {ok:true, canvasId:id, action:name, updated:updatedIds.length, node_ids:updatedIds};
+            }
             const live = affected && adapter.nodes().find(node => node.id === affected.id);
-            return {ok:true, canvasId:id, action:name, ...(run ? {run:'invoked'} : {}), ...(live ? {node:summary(live,true)} : {})};
+            if(affected && !live) throw Error('保存时节点已被移除，请重新读取画布核对结果');
+            if(runReceipt?.output_node_id && !adapter.nodes().some(node => node.id === runReceipt.output_node_id)){
+                throw Error('保存时生成结果节点已被移除，请重新读取画布核对结果');
+            }
+            return {ok:true, canvasId:id, action:name, ...runReceipt, ...(live ? {node:summary(live,true)} : {})};
         }
-        window.CanvasAgentEditor = {describe, execute};
+        window.CanvasAgentEditor = {canvasId:() => adapter.canvas()?.id || '', describe, overview, execute};
     }
     window.CanvasAgentBridge = {install, tripo, loop};
 })();

@@ -1,4 +1,6 @@
+import base64
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -43,6 +45,61 @@ class ImageProviderRequestTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(main.HTTPException) as caught:
                 await main.generate_ai_image("test", "1024x1024", "", "mock-image", provider_id="mock")
         self.assertEqual(caught.exception.status_code, 502)
+
+    async def test_malformed_image_encoding_returns_bad_gateway_without_creating_file(self):
+        provider = {"id": "mock", "base_url": "https://provider.test", "protocol": "openai"}
+        upstream = httpx.MockTransport(lambda request: httpx.Response(200, json={
+            "data": [{"b64_json": "abc"}],
+        }))
+        transport = httpx.ASGITransport(app=main.app, raise_app_exceptions=False)
+        async with httpx.AsyncClient(transport=transport, base_url="http://studio.test") as app:
+            with (
+                tempfile.TemporaryDirectory() as output_dir,
+                patch.object(main, "OUTPUT_OUTPUT_DIR", output_dir),
+                patch.object(main, "get_api_provider", return_value=provider),
+                patch.object(main, "provider_env_key_value", return_value="mock-key"),
+            ):
+                upstream_client = httpx.AsyncClient(transport=upstream)
+                with patch.object(main.httpx, "AsyncClient", return_value=upstream_client):
+                    response = await app.post("/api/online-image", json={
+                        "provider_id": "mock", "prompt": "test", "model": "mock-image",
+                    })
+                self.assertEqual((response.status_code, list(Path(output_dir).iterdir())), (502, []))
+
+    async def test_valid_data_uri_preserves_image_bytes(self):
+        encoded = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jB9sAAAAASUVORK5CYII="
+        for value in (encoded, encoded.replace("+", "-").replace("/", "_")):
+            with self.subTest(value=value), tempfile.TemporaryDirectory() as output_dir:
+                image = main.extract_image({"data": [{"url": "data:image/png;base64," + value}]})
+                with patch.object(main, "OUTPUT_OUTPUT_DIR", output_dir):
+                    url = await main.save_ai_image_to_output(image)
+                saved_file, = Path(output_dir).iterdir()
+                self.assertTrue(url.endswith(".png"))
+                self.assertEqual(saved_file.read_bytes(), base64.b64decode(encoded))
+
+    async def test_malformed_task_query_returns_bad_gateway(self):
+        provider = {"id": "mock", "base_url": "https://provider.test", "protocol": "openai"}
+        upstream = httpx.MockTransport(lambda request: httpx.Response(200, json=[]))
+        transport = httpx.ASGITransport(app=main.app, raise_app_exceptions=False)
+        async with httpx.AsyncClient(transport=transport, base_url="http://studio.test") as app:
+            upstream_client = httpx.AsyncClient(transport=upstream)
+            with (
+                patch.object(main, "get_api_provider", return_value=provider),
+                patch.object(main, "provider_env_key_value", return_value="mock-key"),
+                patch.object(main.httpx, "AsyncClient", return_value=upstream_client),
+            ):
+                response = await app.post("/api/image-task-query", json={"provider_id": "mock", "task_id": "task_test"})
+        self.assertEqual(response.status_code, 502)
+
+    async def test_task_payload_keeps_supported_pending_and_image_shapes(self):
+        provider = {"id": "mock", "base_url": "https://provider.test", "protocol": "openai"}
+        for payload in ({"data": {"status": "processing"}}, [{"url": "https://provider.test/image.png"}]):
+            with self.subTest(payload=payload):
+                upstream = httpx.MockTransport(lambda request: httpx.Response(200, json=payload))
+                async with httpx.AsyncClient(transport=upstream) as client:
+                    with patch.object(main, "provider_env_key_value", return_value="mock-key"):
+                        result = await main.fetch_image_task_payload(client, "task_test", provider)
+                self.assertEqual(result, payload)
 
     async def test_paid_submission_is_not_replayed_after_uncertain_outcome(self):
         for fail_with_gateway_status in (True, False):

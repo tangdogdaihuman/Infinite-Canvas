@@ -7,20 +7,28 @@
 html:not(.studio-route-booting) .app-shell > .sidebar {
     animation-duration: 180ms;
 }
-.app-shell > .sidebar,
-.app-shell > .sidebar:hover,
-.app-shell > .sidebar.is-pinned {
+.app-shell > .sidebar {
     transition-property: width, background-color, border-color;
     transition-duration: 160ms;
     transition-delay: 0s;
 }
-.app-shell > .sidebar :is(.nav-item, .nav-text, .side-pill, .side-pill-text, .logo-ring) {
+.app-shell > .sidebar :is(.nav-item, .nav-text, .side-pill, .side-pill-text, .logo-ring, .settings-fold-chevron) {
     transition-duration: 140ms;
     transition-delay: 0s;
 }
+.app-shell > .sidebar .settings-fold-group {
+    transition: max-height 160ms ease-out, opacity 120ms ease-out;
+}
+.stage[aria-busy="true"] { cursor: progress; }
 .ws-card:hover:not(.dragging) { transform: none; }
 .ws-card, .tool-btn, .create-card {
     transition-duration: 120ms;
+}
+.ws-card-pop, .ws-create-card, .ws-trash-panel.active {
+    transition: opacity 110ms ease-out;
+}
+@starting-style {
+    .ws-card-pop, .ws-create-card, .ws-trash-panel.active { opacity: 0; }
 }
 @media (prefers-reduced-motion: reduce) {
     *, *::before, *::after {
@@ -31,3 +39,25 @@ html:not(.studio-route-booting) .app-shell > .sidebar {
         transition-duration: .01ms !important;
     }
 }
+
+.create-menu {
+    display:block;
+    opacity:0;
+    visibility:hidden;
+    pointer-events:none;
+    transform:translateY(-4px);
+    transition:opacity 130ms ease-out, transform 150ms ease-out, visibility 0s linear 150ms;
+}
+.create-menu.open {
+    opacity:1;
+    visibility:visible;
+    pointer-events:auto;
+    transform:translateY(0);
+    transition-delay:0s;
+}
+
+.output-lightbox.open, .smart-log-lightbox.open, .asset-dialog-backdrop.open,
+.log-modal.open, .model-modal.open, .error-modal.open {
+    animation:editor-overlay-in 150ms ease-out both;
+}
+@keyframes editor-overlay-in { from { opacity:0; } }

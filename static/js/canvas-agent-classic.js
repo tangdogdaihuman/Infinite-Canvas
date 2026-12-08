@@ -10,7 +10,7 @@
         loop:{...loop, fixedPrompt:'text'},
         llm:{llmProvider:'option', model:'option', systemPrompt:'text', userInput:'text'},
         generator:{...imageSize, apiProvider:'option', model:'option', count:'integer:1:8'},
-        midjourney:{apiProvider:'option', mode:'imagine|blend|describe', size:'option', version:'option', speed:'option'},
+        midjourney:{apiProvider:'option', mode:'imagine|blend|edit', size:'option', version:'option', speed:'option'},
         msgen:{msgenModel:'option', msCustomModel:'option', msRatio:'option', msResolution:'option', count:'integer:1:8'},
         comfy:{...imageSize, mode:'text|edit|enhance|custom', comfyWorkflow:'option', width:'integer:16:8192',
             height:'integer:16:8192', count:'integer:1:8', enhanceStrength:'number:0:1', enhanceUpscale:'boolean'},
@@ -22,30 +22,99 @@
         minimax:{minimaxEngine:'option', duration:'number:1:120', aspectRatio:'option', megapixels:'number:0.1:8'},
         ltxDirector:{}, output:{}
     };
-    function update(node, fields){
-        const oldX = node.x, oldY = node.y;
-        Object.assign(node, fields);
-        if(fields.url) node.mediaKind = mediaKindForRef({url:fields.url});
-        if((node.type === 'group' || node.type === 'promptGroup') && (oldX !== node.x || oldY !== node.y)){
-            for(const child of nodes.filter(item => node.items?.includes(item.id))){
-                child.x += node.x - oldX;
-                child.y += node.y - oldY;
+    const isGroup = node => node.type === 'group' || node.type === 'promptGroup';
+    function updateMany(changes){
+        const movedNodes = [];
+        for(const {node,fields} of changes){
+            const oldX = node.x, oldY = node.y;
+            Object.assign(node, fields);
+            if(fields.url) node.mediaKind = mediaKindForRef({url:fields.url});
+            if(isGroup(node) && ('w' in fields || 'h' in fields)){
+                // The native membership test measures the rendered group bounds.
+                const element = nodesEl.querySelector(`.node[data-id="${CSS.escape(node.id)}"]`);
+                if(element && 'w' in fields) element.style.width = `${fields.w}px`;
+                if(element && 'h' in fields) element.style.height = `${fields.h}px`;
             }
+            if(oldX === node.x && oldY === node.y) continue;
+            if(isGroup(node)){
+                for(const child of nodes.filter(item => node.items?.includes(item.id))){
+                    child.x += node.x - oldX;
+                    child.y += node.y - oldY;
+                }
+            } else movedNodes.push(node);
         }
-        if((oldX !== node.x || oldY !== node.y) && node.type !== 'group' && node.type !== 'promptGroup') updateGroupMembership([node]);
+        if(movedNodes.length) updateGroupMembership(movedNodes, {deferRefresh:true});
         syncGeneratorInputs();
+    }
+    const update = (node, fields) => updateMany([{node,fields}]);
+    function makeNode(type,x,y,fields={}){
+        const node = createNodeByType(type,{x,y}, value => value);
+        if(!node) throw Error('编辑器未创建节点');
+        Object.assign(node,fields);
+        if(fields.url) node.mediaKind = mediaKindForRef({url:fields.url});
+        return node;
+    }
+    function addDraftLink(from,to){
+        if(!canConnect(from,to)) return false;
+        connections.push({id:uid('c'),from,to});
+        syncLatestGeneratedOutputToConnection(from,to);
+        return true;
     }
     install({
         kind:'classic', types, canvas:() => canvas, nodes:() => nodes, selected:() => [...selected],
         connections:() => connections, values:node => node, center:() => defaultPoint(),
+        size(node){
+            const {w,h} = estimatedNodeRect(node);
+            return {width:w, height:h};
+        },
+        viewport(){
+            const {x,y,w,h} = currentWorldViewRect();
+            return {x,y, width:w, height:h, scale:viewport.scale};
+        },
         element:node => nodesEl.querySelector(`.node[data-id="${CSS.escape(node.id)}"]`),
-        beforeEdit:pushUndo, update,
+        beforeEdit:pushUndo, isGroup, update, updateMany,
+        arrangeAtoms:canvasArrangeAtoms, arrange:arrangeIdsByConnections,
+        makeNode,
         create(type, x, y){
+            const node = makeNode(type,x,y);
             pushUndo();
-            const node = createNodeByType(type, {x,y});
-            if(!node) throw Error('编辑器未创建节点');
+            nodes.push(node);
             return node;
         },
+        withDraftGraph(draftNodes,draftLinks,prepare){
+            const liveNodes = nodes, liveLinks = connections;
+            try {
+                nodes = draftNodes;
+                connections = draftLinks;
+                prepare();
+            } finally {
+                nodes = liveNodes;
+                connections = liveLinks;
+            }
+        },
+        buildLinkMatches:(link,from,to) => link.from === from && link.to === to,
+        addDraftLink,
+        finishDraftLinks(added){
+            if(!added.length) return;
+            // A later output edge can close a cycle around a generator-to-generator link
+            // accepted earlier. Native save would then prune that previously valid link.
+            const byId = new Map(nodes.map(node => [node.id,node]));
+            const generationLinks = connections.filter(({from,to}) =>
+                CANVAS_GENERATOR_TYPES.includes(byId.get(from)?.type) && CANVAS_GENERATOR_TYPES.includes(byId.get(to)?.type));
+            if(generationLinks.length){
+                const outgoing = canvasOutgoingIds(connections);
+                if(generationLinks.some(({from,to}) => wouldCreateGeneratorCycle(from,to,outgoing))){
+                    throw Error('这些连线会使生成节点形成循环，原有连线已保留');
+                }
+            }
+            const targets = new Set(added.map(link => link.to));
+            for(const node of nodes){
+                if(!targets.has(node.id) || !CANVAS_GENERATOR_TYPES.includes(node.type)) continue;
+                orderedSources(node,generatorSources(node));
+                if(node.type === 'ltxDirector') ltxSyncConnectedImagesToTimeline(node,{deferRefresh:true});
+            }
+        },
+        appendLinks:links => connections.push(...links),
         connect(from, to){
             if(!canConnect(from.id, to.id)) throw Error('编辑器不支持这两个节点的连线');
             if(connections.some(link => link.from === from.id && link.to === to.id)) return;
@@ -67,15 +136,15 @@
             return copy;
         },
         async run(node, cascade){
-            if(node.running || cascadeRunningIds.has(node.id)) throw Error('节点正在运行');
-            if(cascade){
-                if(!computeCascadeOrder(node.id).length) throw Error('此链路没有可运行的生成节点');
-                await runNodeCascade(node.id);
-            } else {
-                if(!canvasRunTypes().includes(node.type)) throw Error('请选择生成节点或使用 cascade 运行上游链路');
-                await runCanvasGenerate(node.id);
+            const ids = new Set(cascade ? computeCascadeOrder(node.id) : [node.id]);
+            for(const output of nodes){
+                const pending = output._pending?.find(item => ids.has(item.run?.node?.id));
+                if(pending) return {run:pending.failed && pending.recoverTaskId ? 'needs_query' : 'pending', output_node_id:output.id};
             }
-            if(node.runStatus === 'failed') throw Error(node.runError || '节点运行失败');
+            if(node.running || [...cascadeContexts.values()].some(ctx => ctx.status === 'running' && ctx.order.some(id => ids.has(id)))) throw Error('节点正在运行');
+            if(cascade) return runNodeCascade(node.id, {propagateError:true});
+            if(!canvasRunTypes().includes(node.type)) throw Error('请选择生成节点或使用 cascade 运行上游链路');
+            return runCanvasGenerate(node.id, {propagateError:true});
         },
         undo(){
             if(!undoStack.length) throw Error('没有可撤销的编辑');

@@ -86,6 +86,27 @@ class CanvasPersistenceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(json.loads(path.read_text(encoding="utf-8")), canvas)
         self.assertEqual(list(path.parent.iterdir()), [path])
 
+    async def test_atomic_save_recovers_from_a_transient_windows_file_lock(self):
+        canvas = await self.create_canvas()
+        path = Path(main.canvas_path(canvas["id"]))
+        replace = main.os.replace
+        busy = PermissionError("temporarily locked")
+        busy.winerror = 5
+        attempts = 0
+
+        def replace_when_released(source, dest):
+            nonlocal attempts
+            attempts += 1
+            if attempts < 3:
+                raise busy
+            replace(source, dest)
+
+        with patch.object(main.os, "replace", side_effect=replace_when_released):
+            main.save_canvas({**canvas, "nodes": [{"id": "retained"}]})
+        self.assertEqual(attempts, 3)
+        self.assertEqual(json.loads(path.read_text(encoding="utf-8"))["nodes"], [{"id": "retained"}])
+        self.assertEqual(list(path.parent.iterdir()), [path])
+
     async def test_stale_trash_action_cannot_purge_a_restored_canvas(self):
         canvas = await self.create_canvas()
         path = f"/api/canvases/{canvas['id']}"

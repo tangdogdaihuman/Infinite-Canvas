@@ -156,7 +156,7 @@
             overflow: hidden;
         }
 
-        .sidebar:hover {
+        .sidebar.is-hovered {
             width: 220px;
             transition-delay: 0s;
         }
@@ -193,7 +193,7 @@
             transition: transform 0.6s var(--fluid-ease) 0.5s, border-radius 0.6s var(--fluid-ease) 0.5s, border-color 0.3s, background-color .18s, box-shadow .2s;
         }
 
-        .sidebar:hover .logo-ring {
+        .sidebar.is-hovered .logo-ring {
             transform: rotate(90deg);
             border-radius: 50%;
             transition-delay: 0s;
@@ -217,7 +217,7 @@
             transition-delay: 0s;
         }
 
-        .sidebar:hover .logo-ring:active {
+        .sidebar.is-hovered .logo-ring:active {
             transform: rotate(90deg) scale(.94);
         }
 
@@ -244,7 +244,7 @@
             padding-left: 14px;
         }
 
-        .sidebar:hover .nav-item {
+        .sidebar.is-hovered .nav-item {
             width: 190px;
             transition-delay: 0s;
         }
@@ -274,7 +274,7 @@
             transition: opacity 0.3s 0.5s;
         }
 
-        .sidebar:hover .nav-text {
+        .sidebar.is-hovered .nav-text {
             opacity: 1;
             transition-delay: 0.1s;
         }
@@ -298,7 +298,7 @@
             transition: width 0.3s var(--fluid-ease) 0.5s, background-color 0.2s, color 0.2s, border-color 0.2s;
         }
 
-        .sidebar:hover .nav-fold-toggle {
+        .sidebar.is-hovered .nav-fold-toggle {
             width: 190px;
             transition-delay: 0s;
         }
@@ -528,7 +528,7 @@
             position:relative;
         }
 
-        .sidebar:hover .side-pill {
+        .sidebar.is-hovered .side-pill {
             width: 170px;
             transition-delay: 0s;
         }
@@ -595,7 +595,7 @@
             overflow: hidden;
             transition: opacity 0.3s 0.5s, max-width 0.3s var(--fluid-ease) 0.5s, transform .22s var(--fluid-ease);
         }
-        .sidebar:hover .settings-fold-chevron,
+        .sidebar.is-hovered .settings-fold-chevron,
         .sidebar.is-pinned .settings-fold-chevron {
             opacity: .72;
             max-width: 16px;
@@ -631,14 +631,14 @@
             overflow:hidden;
             transition: opacity 0.3s 0.5s, max-width 0.3s var(--fluid-ease) 0.5s;
         }
-        .sidebar:hover .side-pill-text {
+        .sidebar.is-hovered .side-pill-text {
             opacity:1;
             max-width:120px;
             transition-delay:.15s;
         }
         /* 折叠态去除 gap，避免图标被推偏 */
         .side-pill { gap:0; }
-        .sidebar:hover .side-pill { gap:8px; }
+        .sidebar.is-hovered .side-pill { gap:8px; }
 
         .project-version-badge {
             width:44px;
@@ -663,14 +663,14 @@
         .project-version-badge.checking { opacity:.6; animation:badge-pulse 1s ease-in-out infinite; }
         @keyframes badge-pulse { 0%,100%{opacity:.5;} 50%{opacity:1;} }
 
-        .sidebar:hover .project-version-badge {
+        .sidebar.is-hovered .project-version-badge {
             width:170px;
             transition-delay:0s;
         }
 
         .project-version-full { display:none; }
-        .sidebar:hover .project-version-compact { display:none; }
-        .sidebar:hover .project-version-full { display:inline; }
+        .sidebar.is-hovered .project-version-compact { display:none; }
+        .sidebar.is-hovered .project-version-full { display:inline; }
 
         .update-now-btn {
             display:none;
@@ -690,11 +690,11 @@
             transition:width 0.3s var(--fluid-ease) 0.5s, background-color .2s, color .2s, border-color .2s;
         }
         .update-now-btn.show { display:flex; }
-        .sidebar:hover .update-now-btn { width:170px; transition-delay:0s; }
+        .sidebar.is-hovered .update-now-btn { width:170px; transition-delay:0s; }
         .update-now-btn:hover { background:#16a34a; color:#fff; border-color:#16a34a; }
         .update-now-btn[disabled] { opacity:.7; cursor:wait; }
         .update-now-btn svg { display:none; width:14px; height:14px; flex:0 0 auto; }
-        .sidebar:hover .update-now-btn svg { display:block; }
+        .sidebar.is-hovered .update-now-btn svg { display:block; }
         .update-now-text {
             opacity:1;
             max-width:42px;
@@ -704,10 +704,10 @@
         }
         .update-action-prefix { display:none; }
         .update-version-full { display:none; }
-        .sidebar:hover .update-version-compact { display:none; }
-        .sidebar:hover .update-version-full { display:inline; }
-        .sidebar:hover .update-action-prefix { display:inline; }
-        .sidebar:hover .update-now-text { max-width:130px; transition-delay:.15s; }
+        .sidebar.is-hovered .update-version-compact { display:none; }
+        .sidebar.is-hovered .update-version-full { display:inline; }
+        .sidebar.is-hovered .update-action-prefix { display:inline; }
+        .sidebar.is-hovered .update-now-text { max-width:130px; transition-delay:.15s; }
         .update-now-btn.show + .project-version-badge { display:none; }
         html.theme-dark .update-now-btn,
         body.theme-dark .update-now-btn {
@@ -1303,52 +1303,8 @@
             transition-delay: .15s;
         }
 
-        .sidebar.is-collapsing:hover {
-            width: 80px;
-        }
-        .sidebar.is-collapsing:hover .logo-ring {
-            transform: none;
-            border-radius: 12px;
-            background: transparent;
-        }
-        .sidebar.is-collapsing:hover .nav-item,
-        .sidebar.is-collapsing:hover .nav-fold-toggle {
-            width: 48px;
-        }
-        .sidebar.is-collapsing:hover .nav-text {
-            opacity: 0;
-        }
-        .sidebar.is-collapsing:hover .side-pill {
-            width: 44px;
-            gap: 0;
-        }
-        .sidebar.is-collapsing:hover .side-pill-text {
-            opacity: 0;
-            max-width: 0;
-        }
-        .sidebar.is-collapsing:hover .project-version-badge {
-            width: 44px;
-        }
-        .sidebar.is-collapsing:hover .project-version-compact,
-        .sidebar.is-collapsing:hover .update-version-compact {
-            display: inline;
-        }
-        .sidebar.is-collapsing:hover .project-version-full,
-        .sidebar.is-collapsing:hover .update-version-full,
-        .sidebar.is-collapsing:hover .update-action-prefix {
-            display: none;
-        }
-        .sidebar.is-collapsing:hover .update-now-btn {
-            width: 56px;
-        }
-        .sidebar.is-collapsing:hover .update-now-btn svg {
-            display: none;
-        }
-        .sidebar.is-collapsing:hover .update-now-text {
-            max-width: 42px;
-        }
     </style>
-    <link rel="stylesheet" href="/static/css/studio-ui.css?v=2026.08.04.1796652864">
+    <link rel="stylesheet" href="/static/css/studio-ui.css?v=2026.08.04.1796659487">
 </head>
 
 <body>
@@ -1360,13 +1316,13 @@
             </button>
 
             <nav>
-                <div class="nav-item" onclick="switchUI(this, 'gpt-chat')">
+                <button type="button" class="nav-item" onclick="switchUI(this, 'gpt-chat')">
                     <svg class="w-5 h-5 flex-shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                         <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"></path>
                     </svg>
                     <span class="nav-text" data-i18n="nav.gpt">GPT 对话</span>
-                </div>
-                <div class="nav-item active" onclick="switchUI(this, 'canvas')">
+                </button>
+                <button type="button" class="nav-item active" onclick="switchUI(this, 'canvas')">
                     <svg class="w-5 h-5 flex-shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                         <rect x="3" y="3" width="7" height="7"></rect>
                         <rect x="14" y="3" width="7" height="7"></rect>
@@ -1374,8 +1330,8 @@
                         <rect x="3" y="14" width="7" height="7"></rect>
                     </svg>
                     <span class="nav-text" data-i18n="nav.canvas">无限画布</span>
-                </div>
-                <div class="nav-item" onclick="switchUI(this, 'asset-manager')">
+                </button>
+                <button type="button" class="nav-item" onclick="switchUI(this, 'asset-manager')">
                     <svg class="w-5 h-5 flex-shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                         <path d="M4 19.5V6.8A2.8 2.8 0 0 1 6.8 4h10.4A2.8 2.8 0 0 1 20 6.8v12.7"></path>
                         <path d="M7 8h10"></path>
@@ -1383,7 +1339,7 @@
                         <path d="M7 16h6"></path>
                     </svg>
                     <span class="nav-text" data-i18n="nav.assetManager">素材库</span>
-                </div>
+                </button>
             </nav>
 
             <div class="side-actions">
@@ -1395,7 +1351,7 @@
                     </svg>
                     <span class="side-pill-text" data-i18n="common.apiSettings">API 设置</span>
                 </button>
-                <button class="side-pill settings-fold-toggle" id="settings-fold-toggle" onclick="toggleSidebarSettings()" type="button" title="更多设置" aria-expanded="false">
+                <button class="side-pill settings-fold-toggle" id="settings-fold-toggle" aria-controls="settings-fold-group" onclick="toggleSidebarSettings()" type="button" title="更多设置" aria-expanded="false">
                     <svg fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                         <circle cx="12" cy="12" r="3"></circle>
                         <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06A1.65 1.65 0 0 0 15 19.4a1.65 1.65 0 0 0-1 .6 1.65 1.65 0 0 0-.36 1.08V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 4.6 15a1.65 1.65 0 0 0-.6-1 1.65 1.65 0 0 0-1.08-.36H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9 4.6a1.65 1.65 0 0 0 1-.6 1.65 1.65 0 0 0 .36-1.08V3a2 2 0 1 1 4 0v.09A1.65 1.65 0 0 0 15 4.6a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9c.22.38.58.69 1 .86.2.08.42.13.65.14H21a2 2 0 1 1 0 4h-.09A1.65 1.65 0 0 0 19.4 15z"></path>
@@ -1405,7 +1361,7 @@
                         <polyline points="6 9 12 15 18 9"></polyline>
                     </svg>
                 </button>
-                <div class="settings-fold-group is-collapsed" id="settings-fold-group">
+                <div class="settings-fold-group is-collapsed" id="settings-fold-group" inert>
                     <button class="side-pill" onclick="toggleTheme()" id="theme-toggle-btn" type="button" title="切换夜间模式">
                         <svg id="icon-moon" fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                             <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"></path>
@@ -1462,11 +1418,11 @@
         </script>
 
         <main class="stage">
-            <iframe id="frame-gpt-chat" data-src="/static/gpt-chat.html?v=2026.08.04.1796653475" scrolling="yes"></iframe>
-            <iframe id="frame-asset-manager" data-src="/static/asset-manager.html?v=2026.08.04.1796653475" scrolling="yes"></iframe>
-            <iframe id="frame-api-settings" data-src="/static/api-settings.html?v=2026.08.04.1796653475" scrolling="yes"></iframe>
-            <iframe id="frame-comfyui-settings" data-src="/static/comfyui-settings.html?v=2026.08.04.1796653475" scrolling="yes"></iframe>
-            <iframe id="frame-canvas" data-src="/static/canvas-list.html?v=2026.08.04.1796653475" class="active" scrolling="yes"></iframe>
+            <iframe inert id="frame-gpt-chat" data-src="/static/gpt-chat.html?v=2026.08.04.1796707457" scrolling="yes"></iframe>
+            <iframe inert id="frame-asset-manager" data-src="/static/asset-manager.html?v=2026.08.04.1796707457" scrolling="yes"></iframe>
+            <iframe inert id="frame-api-settings" data-src="/static/api-settings.html?v=2026.08.04.1796707457" scrolling="yes"></iframe>
+            <iframe inert id="frame-comfyui-settings" data-src="/static/comfyui-settings.html?v=2026.08.04.1796707457" scrolling="yes"></iframe>
+            <iframe inert id="frame-canvas" data-src="/static/canvas-list.html?v=2026.08.04.1796707457" class="active" scrolling="yes"></iframe>
 
         </main>
     </div>
@@ -1496,12 +1452,7 @@
             if(!sidebar) return;
             pauseScaleInFrames();
             sidebar.classList.toggle('is-pinned', pinned);
-            if(!pinned) {
-                sidebar.classList.add('is-collapsing');
-                window.setTimeout(() => sidebar.classList.remove('is-collapsing'), 360);
-            } else {
-                sidebar.classList.remove('is-collapsing');
-            }
+            if(!pinned) sidebar.classList.remove('is-hovered');
             if(logo) {
                 logo.setAttribute('aria-pressed', pinned ? 'true' : 'false');
                 logo.title = pinned ? '收起导航栏' : '固定导航栏';
@@ -1523,7 +1474,11 @@
         function setSidebarSettingsCollapsed(collapsed, options = {}) {
             const group = document.getElementById('settings-fold-group');
             const toggle = document.getElementById('settings-fold-toggle');
-            if(group) group.classList.toggle('is-collapsed', collapsed);
+            if(group) {
+                if(collapsed && group.contains(document.activeElement)) toggle?.focus();
+                group.inert = collapsed;
+                group.classList.toggle('is-collapsed', collapsed);
+            }
             if(toggle) {
                 toggle.setAttribute('aria-expanded', collapsed ? 'false' : 'true');
                 toggle.title = collapsed ? '展开更多设置' : '收起更多设置';
@@ -1549,15 +1504,39 @@
             } catch(e) {}
         }
 
+        let requestedFrame = null;
+
+        function showRequestedFrame(frame) {
+            if(frame !== requestedFrame) return;
+            for(const page of frame.parentElement.querySelectorAll('iframe')) {
+                page.classList.toggle('active', page === frame);
+                page.inert = page !== frame;
+            }
+            frame.parentElement.removeAttribute('aria-busy');
+            if(frame.id === 'frame-canvas') {
+                frame.contentWindow?.postMessage({ type:'canvas-focus' }, location.origin);
+            }
+        }
+
         function switchUI(el, id, options = {}) {
             resetStudioRootScroll();
             if(!PAGE_IDS.includes(id)) id = DEFAULT_PAGE_ID;
-            document.querySelectorAll('.nav-item,.side-pill').forEach(n => n.classList.remove('active'));
-            if(el) el.classList.add('active');
-            document.querySelectorAll('iframe').forEach(f => f.classList.remove('active'));
+            document.querySelectorAll('[onclick^="switchUI"]').forEach(item => {
+                item.classList.toggle('active', item === el);
+                if(item === el) item.setAttribute('aria-current', 'page');
+                else item.removeAttribute('aria-current');
+            });
             const target = document.getElementById('frame-' + id);
-            target.classList.add('active');
-            if (!target.src) target.src = target.dataset.src;
+            requestedFrame = target;
+            if(target.dataset.ready) {
+                showRequestedFrame(target);
+            } else {
+                // Keep the previous page painted while the next document loads.
+                target.parentElement.setAttribute('aria-busy', 'true');
+                const previous = target.parentElement.querySelector('iframe.active');
+                if(previous) previous.inert = true;
+                if(!target.hasAttribute('src')) target.src = target.dataset.src;
+            }
             if(!options.skipRemember) localStorage.setItem(ACTIVE_PAGE_KEY, id);
             // sync theme to newly activated iframe
             syncThemeToFrame(target);
@@ -1565,10 +1544,6 @@
             syncScaleToFrame(target);
             if(id === 'comfyui-settings') {
                 setSidebarSettingsCollapsed(false, { skipRemember:true });
-            }
-            // 切换到画布时通知刷新工作流列表（防止在 comfyui-settings 修改后画布未及时更新）
-            if (id === 'canvas' && target.src) {
-                try { target.contentWindow?.postMessage({ type: 'canvas-focus' }, '*'); } catch(e) {}
             }
             resetStudioRootScroll();
         }
@@ -1758,17 +1733,30 @@
             broadcastLanguage();
             const sidebar = document.getElementById('studioSidebar');
             if(sidebar) {
-                sidebar.addEventListener('mouseenter', () => pauseScaleInFrames());
-                sidebar.addEventListener('mouseleave', () => pauseScaleInFrames());
+                sidebar.addEventListener('pointerenter', event => {
+                    if(event.pointerType === 'touch') return;
+                    sidebar.classList.add('is-hovered');
+                    pauseScaleInFrames();
+                });
+                sidebar.addEventListener('pointerleave', () => {
+                    if(sidebar.classList.contains('is-hovered')) pauseScaleInFrames();
+                    sidebar.classList.remove('is-hovered');
+                });
             }
         });
 
         // sync theme when iframe loads
         document.querySelectorAll('iframe').forEach(f => {
             f.addEventListener('load', () => {
+                if(!f.hasAttribute('src')) return;
+                try {
+                    if(f.contentWindow.location.href === 'about:blank') return;
+                } catch(e) { /* Browser-managed error documents can be cross-origin. */ }
+                f.dataset.ready = '1';
                 syncThemeToFrame(f);
                 syncLanguageToFrame(f);
                 syncScaleToFrame(f);
+                showRequestedFrame(f);
             });
         });
 

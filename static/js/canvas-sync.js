@@ -55,5 +55,89 @@
             .slice(0, 500);
     }
 
-    global.CanvasSync = {equal, mergeFields, mergeItems, mergeLogs};
+    function rebaseHistory(history, before, after, connectionKey){
+        const nodesChanged = !equal(before.nodes, after.nodes);
+        const connectionsChanged = !equal(before.connections, after.connections);
+        if(!nodesChanged && !connectionsChanged) return;
+        const preferNew = (previous, current, base) => mergeFields(current, previous, base);
+        for(const state of history){
+            if(nodesChanged){
+                state.nodes = structuredClone(mergeItems(before.nodes, state.nodes, after.nodes, node => node.id, preferNew));
+            }
+            const nodeIds = new Set(state.nodes.map(node => node.id));
+            const connections = connectionsChanged
+                ? mergeItems(before.connections, state.connections, after.connections, connectionKey, preferNew)
+                : state.connections;
+            state.connections = structuredClone(connections.filter(connection => nodeIds.has(connection.from) && nodeIds.has(connection.to)));
+        }
+    }
+
+    function arrangeAtoms(ids, nodes, membersOf){
+        const known = new Set(nodes.map(node => node.id));
+        const parent = new Map();
+        for(const node of nodes){
+            for(const memberId of membersOf(node)){
+                if(memberId !== node.id && known.has(memberId) && !parent.has(memberId)) parent.set(memberId, node.id);
+            }
+        }
+        const resolved = new Map();
+        function atomFor(id){
+            const path = new Map();
+            let current = id;
+            while(parent.has(current) && !resolved.has(current)){
+                if(path.has(current)){
+                    // Keep a stable representative when older group data contains a cycle.
+                    current = [...path.keys()].slice(path.get(current)).sort()[0];
+                    break;
+                }
+                path.set(current, path.size);
+                current = parent.get(current);
+            }
+            const atom = resolved.get(current) ?? current;
+            for(const memberId of path.keys()) resolved.set(memberId, atom);
+            return atom;
+        }
+        return {ids:[...new Set(ids.filter(id => known.has(id)).map(atomFor))], atomFor};
+    }
+
+    function arrangeDepths(ids, links, atomFor){
+        const depth = new Map(ids.map(id => [id, 0]));
+        const incoming = new Map(ids.map(id => [id, 0]));
+        const outgoing = new Map(ids.map(id => [id, new Set()]));
+        for(const link of links){
+            const from = atomFor(link.from), to = atomFor(link.to);
+            const targets = outgoing.get(from);
+            if(from === to || !targets || !incoming.has(to) || targets.has(to)) continue;
+            targets.add(to);
+            incoming.set(to, incoming.get(to) + 1);
+        }
+        const queue = ids.filter(id => incoming.get(id) === 0);
+        for(let i = 0; i < queue.length; i++){
+            const id = queue[i];
+            for(const to of outgoing.get(id)){
+                depth.set(to, Math.max(depth.get(to), depth.get(id) + 1));
+                incoming.set(to, incoming.get(to) - 1);
+                if(incoming.get(to) === 0) queue.push(to);
+            }
+        }
+        // Connections in a cycle have no consistent left-to-right order.
+        for(const id of ids){
+            if(incoming.get(id) > 0) depth.set(id, 0);
+        }
+        return depth;
+    }
+
+    async function submitImageBatch(count, submit){
+        const attempts = await Promise.allSettled(Array.from({length:count}, async () => {
+            const task = await submit();
+            if(!task?.task_id) throw new Error('服务未返回任务 ID');
+            return task;
+        }));
+        const tasks = attempts.filter(result => result.status === 'fulfilled').map(result => result.value);
+        if(!tasks.length) throw attempts[0].reason;
+        const submissionIssue = tasks.length === count ? '' : `本批请求 ${count} 个，已收到 ${tasks.length} 个任务 ID；请先核对已受理的结果，再补跑缺少的数量。`;
+        return {tasks, submissionIssue};
+    }
+
+    global.CanvasSync = {equal, mergeFields, mergeItems, mergeLogs, rebaseHistory, arrangeAtoms, arrangeDepths, submitImageBatch};
 })(window);

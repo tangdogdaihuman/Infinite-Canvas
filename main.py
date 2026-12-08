@@ -32,7 +32,7 @@ from threading import Lock, RLock, Thread
 import httpx
 from PIL import Image, ImageOps
 from io import BytesIO
-from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect, UploadFile, File, Form, Header, Request
+from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect, UploadFile, File, Form, Header, Request, Depends, Query
 from fastapi.exceptions import RequestValidationError
 from fastapi.staticfiles import StaticFiles
 
@@ -40,7 +40,7 @@ from fastapi.staticfiles import StaticFiles
 # 嵌入式 python 的 python310._pth 只含解释器目录，脚本目录不在 sys.path，需显式补入项目根
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from providers.tripo import router as tripo_router
-from providers import canvas_agent
+from providers import canvas_agent, canvas_agent_conversation
 from providers.tripo import events as tripo_events
 from providers.tripo.client import response_data as tripo_response_data
 from providers.tripo.config import TRIPO_BASE_URL, normalize_tripo_base_url
@@ -2610,7 +2610,15 @@ def write_json_file_atomic(path, data):
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             json.dump(data, f, ensure_ascii=False, indent=2)
-        os.replace(temp_path, path)
+        # Windows can briefly deny replacement while another reader holds a file handle.
+        for attempt in range(4):
+            try:
+                os.replace(temp_path, path)
+                break
+            except PermissionError as exc:
+                if getattr(exc, "winerror", None) not in (5, 32, 33) or attempt == 3:
+                    raise
+                time.sleep(0.02 * (2 ** attempt))
     finally:
         if os.path.exists(temp_path):
             os.remove(temp_path)
@@ -5923,7 +5931,10 @@ async def fetch_image_task_payload(client, task_id, provider=None):
         headers=api_headers(provider=provider),
     )
     response.raise_for_status()
-    return image_provider_json(response)
+    payload = image_provider_json(response)
+    if not isinstance(payload, dict):
+        extract_image(payload)
+    return payload
 
 async def wait_for_image_task(client, task_id, provider=None):
     is_apimart = is_apimart_provider(provider)
@@ -8537,6 +8548,13 @@ async def save_ai_image_to_output(image_data, prefix="online_", category="output
     filename = f"{prefix}{uuid.uuid4().hex[:10]}.png"
     path = output_path_for(filename, category)
     if image_data["type"] == "b64":
+        try:
+            encoded = "".join(image_data["value"].split())
+            raw = base64.b64decode(encoded, altchars=b"-_", validate=True)
+        except ValueError as exc:
+            raise HTTPException(status_code=502, detail="上游生图接口返回了无效的图片编码。") from exc
+        if not raw:
+            raise HTTPException(status_code=502, detail="上游生图接口返回了空图片。")
         mime_type = str(image_data.get("mime_type") or "").lower()
         if "jpeg" in mime_type or "jpg" in mime_type:
             filename = filename[:-4] + ".jpg"
@@ -8545,7 +8563,7 @@ async def save_ai_image_to_output(image_data, prefix="online_", category="output
             filename = filename[:-4] + ".webp"
             path = output_path_for(filename, category)
         with open(path, "wb") as f:
-            f.write(base64.b64decode(image_data["value"]))
+            f.write(raw)
         return output_url_for(filename, category)
     value = image_data["value"]
     if value.startswith(LOCAL_MEDIA_URL_PREFIXES):
@@ -15109,12 +15127,45 @@ async def canvas_video(payload: CanvasVideoRequest):
 
 # --- Canvas LLM ---
 
+async def canvas_model_turn_while_connected(request, payload, endpoint, headers, *, compact=False):
+    # FastAPI has already read the JSON body. The next meaningful ASGI event is the disconnect.
+    async def wait_for_disconnect():
+        while True:
+            if (await request.receive())["type"] == "http.disconnect":
+                return
+
+    disconnect = asyncio.create_task(wait_for_disconnect())
+    model = asyncio.create_task(canvas_agent.model_turn(payload, endpoint, headers, compact=compact))
+    try:
+        finished, _ = await asyncio.wait((disconnect, model), return_when=asyncio.FIRST_COMPLETED)
+        if disconnect in finished:
+            disconnect.result()
+            if compact:
+                raise HTTPException(409, "会话压缩已停止。")
+            raise HTTPException(499, "画布助手请求已停止。")
+        return model.result()
+    finally:
+        for task in (disconnect, model):
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(disconnect, model, return_exceptions=True)
+
+
 @app.post("/api/canvas-agent/turn")
 async def canvas_agent_turn(payload: canvas_agent.AgentTurn, request: Request,
                             x_canvas_model_key: str = Header(default="")):
+    endpoint, headers = canvas_model_connection(payload, request, x_canvas_model_key)
+    return await canvas_model_turn_while_connected(request, payload, endpoint, headers)
+
+
+def check_assistant_origin(request: Request):
     origin = request.headers.get("origin")
-    if origin and urllib.parse.urlsplit(origin).netloc != request.headers.get("host"):
+    if origin and origin.lower() != f"{request.url.scheme}://{request.headers.get('host', '')}".lower():
         raise HTTPException(403, "请从画布页面连接助手。")
+
+
+def canvas_model_connection(payload, request, x_canvas_model_key):
+    check_assistant_origin(request)
     if payload.provider == "@custom":
         endpoint = canvas_agent.completion_url(payload.base_url or "https://api.openai.com/v1")
         key = x_canvas_model_key.strip()
@@ -15134,7 +15185,7 @@ async def canvas_agent_turn(payload: canvas_agent.AgentTurn, request: Request,
             headers = {"Authorization": bearer_auth_value(x_canvas_model_key)}
         else:
             headers = api_headers(provider=provider, model=payload.model)
-    return {"message": await canvas_agent.model_turn(payload, endpoint, headers)}
+    return endpoint, headers
 
 @app.post("/api/canvas-llm")
 async def canvas_llm(payload: CanvasLLMRequest):
@@ -15356,6 +15407,76 @@ async def update_canvas_meta(canvas_id: str, payload: CanvasMetaUpdate):
 @app.get("/api/canvases/{canvas_id}")
 async def get_canvas(canvas_id: str):
     return {"canvas": load_canvas(canvas_id)}
+
+def canvas_assistant_conversation_path(canvas_id):
+    load_canvas(canvas_id)
+    # GPT conversation user directories never start with a dot.
+    return os.path.join(CONVERSATION_DIR, ".canvas-assistant", os.path.basename(canvas_path(canvas_id)))
+
+@app.get("/api/canvases/{canvas_id}/assistant-conversation", dependencies=[Depends(check_assistant_origin)])
+def get_canvas_assistant_conversation(canvas_id: str, before: str = Query(default="", max_length=128)):
+    path = canvas_assistant_conversation_path(canvas_id)
+    return canvas_agent_conversation.load_page(path, before)
+
+@app.put("/api/canvases/{canvas_id}/assistant-conversation", dependencies=[Depends(check_assistant_origin)])
+def set_canvas_assistant_conversation_turn(
+    canvas_id: str,
+    turn: canvas_agent_conversation.ConversationTurn = Depends(canvas_agent_conversation.read_turn),
+):
+    path = canvas_assistant_conversation_path(canvas_id)
+    saved = canvas_agent_conversation.save_turn(path, turn, write_json_file_atomic)
+    return {"turn": saved}
+
+
+@app.get("/api/canvases/{canvas_id}/assistant-sessions", dependencies=[Depends(check_assistant_origin)])
+def list_canvas_assistant_sessions(canvas_id: str):
+    return {"sessions": canvas_agent_conversation.list_sessions(canvas_assistant_conversation_path(canvas_id))}
+
+
+@app.post("/api/canvases/{canvas_id}/assistant-sessions", dependencies=[Depends(check_assistant_origin)])
+def new_canvas_assistant_session(canvas_id: str):
+    path = canvas_assistant_conversation_path(canvas_id)
+    return {"session": canvas_agent_conversation.create_session(path, write_json_file_atomic)}
+
+
+def assistant_session_file(canvas_id, session_id):
+    return canvas_agent_conversation.session_path(canvas_assistant_conversation_path(canvas_id), session_id)
+
+
+@app.get("/api/canvases/{canvas_id}/assistant-sessions/{session_id}", dependencies=[Depends(check_assistant_origin)])
+def get_canvas_assistant_session(canvas_id: str, session_id: str, before: str = Query(default="", max_length=128)):
+    return canvas_agent_conversation.session_page(assistant_session_file(canvas_id, session_id), before)
+
+
+@app.put("/api/canvases/{canvas_id}/assistant-sessions/{session_id}", dependencies=[Depends(check_assistant_origin)])
+def write_canvas_assistant_session(canvas_id: str, session_id: str,
+                                   turn: canvas_agent_conversation.ConversationTurn = Depends(canvas_agent_conversation.read_turn)):
+    path = assistant_session_file(canvas_id, session_id)
+    return {"turn": canvas_agent_conversation.save_turn(path, turn, write_json_file_atomic)}
+
+
+@app.post("/api/canvases/{canvas_id}/assistant-sessions/{session_id}/compact", dependencies=[Depends(check_assistant_origin)])
+async def compact_canvas_assistant_session(canvas_id: str, session_id: str, payload: canvas_agent.AgentConnection,
+                                           request: Request, x_canvas_model_key: str = Header(default="")):
+    path = assistant_session_file(canvas_id, session_id)
+    previous, revisions, turns = await asyncio.to_thread(canvas_agent_conversation.compaction_snapshot, path)
+    if not turns:
+        return {"summary": previous, "changed": False}
+    endpoint, headers = canvas_model_connection(payload, request, x_canvas_model_key)
+    text = previous["text"] if previous else ""
+    for chunk in canvas_agent_conversation.summary_chunks(turns):
+        if await request.is_disconnected():
+            raise HTTPException(409, "会话压缩已停止。")
+        turn = canvas_agent.AgentTurn(**payload.model_dump(), context={"previous_summary": text},
+                                     messages=[{"role": "user", "content": chunk}])
+        result = await canvas_model_turn_while_connected(request, turn, endpoint, headers, compact=True)
+        text = result["message"]["content"].strip()
+        if len(text) > 8000:
+            raise HTTPException(502, "模型返回的摘要过长，原会话仍已保存，请重试。")
+    if await request.is_disconnected():
+        raise HTTPException(409, "会话压缩已停止。")
+    summary = await asyncio.to_thread(canvas_agent_conversation.store_summary, path, revisions, text, write_json_file_atomic)
+    return {"summary": summary, "changed": True}
 
 @app.post("/api/canvases/{canvas_id}/touch")
 async def touch_canvas(canvas_id: str):
@@ -15980,14 +16101,33 @@ async def delete_asset_library_category(category_id: str, library_id: str = ""):
     save_asset_library(lib)
     return {"library": lib}
 
-@app.post("/api/asset-library/items")
-async def add_asset_library_item(payload: AssetLibraryAddRequest):
+def asset_library_media_destination(category_id, library_id):
     lib = load_asset_library()
-    cat = find_asset_category_in_library(lib, payload.category_id, payload.library_id)
+    library = find_asset_library(lib, library_id)
+    cat = next((cat for cat in library.get("categories", []) if cat.get("id") == category_id), None)
     if not cat:
         raise HTTPException(status_code=404, detail="分类不存在")
     if cat.get("type") != "image":
         raise HTTPException(status_code=400, detail="该分类暂不支持添加媒体")
+    return library["id"], cat
+
+def append_asset_library_media(library_id, category_id, items):
+    # Classification can await a remote provider, so apply only these additions to fresh metadata.
+    lib = load_asset_library()
+    _, cat = find_asset_category_with_library(lib, category_id, library_id)
+    if not cat or cat.get("type") != "image":
+        for item in items:
+            remove_asset_library_file(item)
+        if not cat:
+            raise HTTPException(status_code=404, detail="分类不存在")
+        raise HTTPException(status_code=400, detail="该分类暂不支持添加媒体")
+    cat.setdefault("items", []).extend(items)
+    save_asset_library(lib)
+    return lib
+
+@app.post("/api/asset-library/items")
+async def add_asset_library_item(payload: AssetLibraryAddRequest):
+    library_id, cat = asset_library_media_destination(payload.category_id, payload.library_id)
     src = output_file_from_url(payload.url)
     if not src:
         raise HTTPException(status_code=400, detail="只支持保存本地 /assets 或 /output 媒体")
@@ -15996,19 +16136,13 @@ async def add_asset_library_item(payload: AssetLibraryAddRequest):
         classification = await classify_asset_image_best_effort(output_file_from_url(item.get("url") or "") or src)
         if classification:
             item["classification"] = classification
-    cat.setdefault("items", []).append(item)
-    save_asset_library(lib)
+    lib = append_asset_library_media(library_id, payload.category_id, [item])
     return {"library": lib, "item": item}
 
 @app.post("/api/asset-library/items/batch")
 async def batch_add_asset_library_items(payload: AssetLibraryBatchAddRequest):
     added = []
-    lib = load_asset_library()
-    cat = find_asset_category_in_library(lib, payload.category_id, payload.library_id)
-    if not cat:
-        raise HTTPException(status_code=404, detail="分类不存在")
-    if cat.get("type") != "image":
-        raise HTTPException(status_code=400, detail="该分类暂不支持添加媒体")
+    library_id, cat = asset_library_media_destination(payload.category_id, payload.library_id)
     for entry in (payload.items or [])[:200]:
         entry.category_id = payload.category_id
         entry.library_id = payload.library_id
@@ -16020,9 +16154,8 @@ async def batch_add_asset_library_items(payload: AssetLibraryBatchAddRequest):
             classification = await classify_asset_image_best_effort(output_file_from_url(item.get("url") or "") or src)
             if classification:
                 item["classification"] = classification
-        cat.setdefault("items", []).append(item)
         added.append(item)
-    save_asset_library(lib)
+    lib = append_asset_library_media(library_id, payload.category_id, added)
     return {"library": lib, "items": added}
 
 @app.get("/api/shared-folders")
@@ -16104,12 +16237,7 @@ async def import_shared_folder_files(payload: SharedFolderImport):
     if not entry:
         raise HTTPException(status_code=404, detail="共享文件夹不存在")
     folder_abs = shared_folder_abs(entry)
-    lib = load_asset_library()
-    cat = find_asset_category_in_library(lib, payload.category_id, payload.library_id)
-    if not cat:
-        raise HTTPException(status_code=404, detail="分类不存在")
-    if cat.get("type") != "image":
-        raise HTTPException(status_code=400, detail="该分类暂不支持添加媒体")
+    library_id, cat = asset_library_media_destination(payload.category_id, payload.library_id)
     added = []
     for rel in (payload.paths or [])[:200]:
         abs_path = shared_child_abs(folder_abs, rel)
@@ -16123,9 +16251,8 @@ async def import_shared_folder_files(payload: SharedFolderImport):
             classification = await classify_asset_image_best_effort(output_file_from_url(item.get("url") or "") or abs_path)
             if classification:
                 item["classification"] = classification
-        cat.setdefault("items", []).append(item)
         added.append(item)
-    save_asset_library(lib)
+    lib = append_asset_library_media(library_id, payload.category_id, added)
     return {"library": lib, "items": added}
 
 async def caption_image_with_provider(abs_path, prompt, provider_id, model, ms_model=""):
@@ -16214,7 +16341,6 @@ def find_asset_item_in_library(lib, item_id, library_id=""):
 async def classify_asset_library_items(payload: AssetLibraryClassifyRequest):
     lib = load_asset_library()
     results = []
-    changed = False
     for item_id in (payload.ids or [])[:80]:
         item = find_asset_item_in_library(lib, item_id, payload.library_id)
         result = {"id": item_id, "ok": False, "classification": None, "error": ""}
@@ -16233,15 +16359,25 @@ async def classify_asset_library_items(payload: AssetLibraryClassifyRequest):
             continue
         try:
             classification = await classify_image_with_provider(path, payload.provider, payload.model, payload.ms_model, payload.prompt)
-            item["classification"] = classification
-            changed = True
             result.update({"ok": True, "classification": classification})
         except Exception as exc:
             result["error"] = str(getattr(exc, "detail", "") or exc)
         results.append(result)
-    if changed:
+    # 分类期间素材库可能已被编辑，只把分类结果写回当前仍存在的素材。
+    lib = load_asset_library()
+    count = 0
+    for result in results:
+        if not result["ok"]:
+            continue
+        item = find_asset_item_in_library(lib, result["id"], payload.library_id)
+        if not item:
+            result.update({"ok": False, "classification": None, "error": "资产不存在"})
+            continue
+        item["classification"] = result["classification"]
+        count += 1
+    if count:
         save_asset_library(lib)
-    return {"library": lib, "count": sum(1 for item in results if item.get("ok")), "items": results}
+    return {"library": lib, "count": count, "items": results}
 
 @app.post("/api/asset-library/items/{item_id}/register-avatar")
 async def register_asset_library_avatar(item_id: str, payload: AssetAvatarRegisterRequest):
@@ -16280,9 +16416,11 @@ async def register_asset_library_avatar(item_id: str, payload: AssetAvatarRegist
         )
     else:
         raise HTTPException(status_code=400, detail="该平台的认证后端尚未接入。")
-    regs = target_item.get("registrations")
-    if not isinstance(regs, dict):
-        regs = {}
+    lib = load_asset_library()
+    target_item = find_asset_item_in_library(lib, item_id, payload.library_id)
+    if not target_item:
+        raise HTTPException(status_code=404, detail="资产不存在")
+    regs = target_item.get("registrations") if isinstance(target_item.get("registrations"), dict) else {}
     regs[platform] = {
         "provider_id": provider["id"],
         "project_name": project_name,
@@ -16320,6 +16458,14 @@ async def check_asset_library_avatar(item_id: str, payload: AssetAvatarRegisterR
         )
     else:
         raise HTTPException(status_code=400, detail="该平台的认证后端尚未接入。")
+    lib = load_asset_library()
+    target_item = find_asset_item_in_library(lib, item_id, payload.library_id)
+    if not target_item:
+        raise HTTPException(status_code=404, detail="资产不存在")
+    regs = target_item.get("registrations") if isinstance(target_item.get("registrations"), dict) else {}
+    reg = regs.get(platform) if isinstance(regs.get(platform), dict) else {}
+    if str(reg.get("task_id") or "").strip() != task_id:
+        return {"library": lib, "item": target_item}
     reg["status"] = result["status"]
     reg["detail"] = result.get("detail") or ""
     if result["status"] == "Active" and result.get("asset_uri"):

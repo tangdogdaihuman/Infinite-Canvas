@@ -467,7 +467,7 @@ let managerSelectedAssetIds = new Set();
 let managerSelectedWorkflowIds = new Set();
 let managerSelectedPromptIds = new Set();
 let activeCanvasWorkflowCategoryId = '';
-const activeCanvasTaskPolls = new Set();
+const activeCanvasTaskPolls = new Map();
 let hoveredConnectionId = '';
 let lastMouseBoard = {x: 0, y: 0};
 let undoStack = [];
@@ -587,10 +587,11 @@ function loadLocalViewportMap(){
 function localViewportForCanvas(canvasId, fallback={x:0, y:0, scale:1}){
     const item = loadLocalViewportMap()[canvasId || ''];
     if(!item || typeof item !== 'object') return {...fallback};
+    const scale = Number(item.scale);
     return {
         x:Number.isFinite(Number(item.x)) ? Number(item.x) : Number(fallback.x || 0),
         y:Number.isFinite(Number(item.y)) ? Number(item.y) : Number(fallback.y || 0),
-        scale:Number.isFinite(Number(item.scale)) ? Math.max(.12, Math.min(8, Number(item.scale))) : Number(fallback.scale || 1)
+        scale:Number.isFinite(scale) && scale > 0 ? scale : Number(fallback.scale || 1)
     };
 }
 function saveLocalViewport(){
@@ -1184,6 +1185,12 @@ function refreshGateViewControls(){
         });
     }
 }
+function notifyCanvasAgentCanvas(id){
+    const state = document.documentElement.dataset;
+    if((state.canvasAgentCanvasId || '') === id) return;
+    state.canvasAgentCanvasId = id;
+    window.dispatchEvent(new CustomEvent('canvas-agent-canvas-change', {detail:{id}}));
+}
 function setCanvasMode(open){
     shell.classList.toggle('no-canvas', !open);
     if(!open){
@@ -1191,6 +1198,7 @@ function setCanvasMode(open){
         linksEl.innerHTML = '';
         linkControlsEl.innerHTML = '';
         selectionHub.classList.remove('open');
+        notifyCanvasAgentCanvas('');
     } else if(currentCanvasTitle) {
         currentCanvasTitle.textContent = canvas?.title || tr('canvas.untitled');
         currentCanvasTime.textContent = formatCanvasTime(canvas?.updated_at || canvas?.created_at);
@@ -1484,11 +1492,17 @@ function serializableCanvasNode(node){
 function serializableCanvasNodes(list=nodes){
     return (list || []).map(serializableCanvasNode);
 }
+function classicConnectionKey(connection){
+    return connection.id || `${connection.from}->${connection.to}`;
+}
 function mergeCanvasConflict(remote){
     const {mergeItems, mergeLogs} = window.CanvasSync;
+    const history = [...undoStack, ...redoStack];
+    const before = history.length ? snapshotCanvasState() : null;
     const nodeValue = node => node ? serializableCanvasNode(node) : undefined;
     nodes = mergeItems(lastSavedCanvas.nodes || [], nodes, remote.nodes || [], node => node.id, undefined, nodeValue);
-    connections = mergeItems(lastSavedCanvas.connections || [], connections, remote.connections || [], connection => connection.id || `${connection.from}->${connection.to}`);
+    connections = mergeItems(lastSavedCanvas.connections || [], connections, remote.connections || [], classicConnectionKey);
+    if(before) window.CanvasSync.rebaseHistory(history, before, snapshotCanvasState(), classicConnectionKey);
     canvas.logs = mergeLogs(lastSavedCanvas.logs || [], canvas.logs || [], remote.logs || []);
     if(canvas.title === lastSavedCanvas.title) canvas.title = remote.title;
     if(canvas.icon === lastSavedCanvas.icon) canvas.icon = remote.icon;
@@ -1980,6 +1994,7 @@ async function createCanvas(){
         selected.clear();
         setCanvasMode(true);
         render();
+        notifyCanvasAgentCanvas(canvas.id);
         setStatus('Saved');
         setCreateMode(false);
         await loadCanvasList(false);
@@ -2133,6 +2148,7 @@ async function openCanvas(id){
         setCanvasMode(true);
         renderCanvasList();
         render();
+        notifyCanvasAgentCanvas(canvas.id);
         resumeCanvasImageTasks();
         resumeTripoTasks();
         startCanvasRemotePolling();
@@ -2148,6 +2164,8 @@ function applyRemoteCanvasData(remote){
     if(!remote || !canvas || remote.id !== canvas.id) return;
     if(localCanvasDirty || savingCanvasNow) return;
     if(dragNode || resizeNode || llmPaneDrag || knifeActive || tempLink) return;
+    const history = [...undoStack, ...redoStack];
+    const before = history.length ? snapshotCanvasState() : null;
     applyingRemoteCanvas = true;
     try {
         resetCascadeRuntimeState();
@@ -2165,6 +2183,7 @@ function applyRemoteCanvasData(remote){
         resetTransientRunState(nodes);
         sanitizeConnections();
         pruneMissingComfyWorkflows();
+        if(before) window.CanvasSync.rebaseHistory(history, before, snapshotCanvasState(), classicConnectionKey);
         refreshMissingCanvasAssets().then(() => render());
         selected = new Set([...localSelectedIds].filter(id => nodes.some(node => node.id === id)));
         renderCanvasList();
@@ -2548,17 +2567,17 @@ function addNode(node){
     return node;
 }
 function defaultPoint(dx=0, dy=0){ return screenToWorld(window.innerWidth / 2 + dx, window.innerHeight / 2 + dy); }
-function addImageNode(point){
+function addImageNode(point, insert=addNode){
     const p = point || defaultPoint(-120, 0);
-    return addNode({id:uid('img'), type:'image', x:p.x, y:p.y, url:'', name:'空白图片'});
+    return insert({id:uid('img'), type:'image', x:p.x, y:p.y, url:'', name:'空白图片'});
 }
-function addPromptNode(point){
+function addPromptNode(point, insert=addNode){
     const p = point || defaultPoint(0, 0);
-    return addNode({id:uid('prompt'), type:'prompt', x:p.x, y:p.y, text:''});
+    return insert({id:uid('prompt'), type:'prompt', x:p.x, y:p.y, text:''});
 }
-function addLoopNode(point){
+function addLoopNode(point, insert=addNode){
     const p = point || defaultPoint(40, 0);
-    return addNode({
+    return insert({
         id:uid('loop'),
         type:'loop',
         x:p.x,
@@ -2575,9 +2594,9 @@ function addLoopNode(point){
         fixedPrompt:''
     });
 }
-function addGroupNode(point){
+function addGroupNode(point, insert=addNode){
     const p = point || defaultPoint(40, 0);
-    return addNode({id:uid('grp'), type:'group', x:p.x, y:p.y, w:300, h:220, items:[]});
+    return insert({id:uid('grp'), type:'group', x:p.x, y:p.y, w:300, h:220, items:[]});
 }
 function pickMediaForNode(nodeId){
     const input = document.createElement('input');
@@ -2589,10 +2608,10 @@ function pickMediaForNode(nodeId){
     };
     input.click();
 }
-function addLLMNode(point){
+function addLLMNode(point, insert=addNode){
     const p = point || defaultPoint(80, 0);
     const providerId = chatApiProviders()[0]?.id || 'comfly';
-    return addNode({
+    return insert({
         id:uid('llm'),
         type:'llm',
         x:p.x,
@@ -2609,23 +2628,23 @@ function addLLMNode(point){
         running:false
     });
 }
-function addGeneratorNode(point){
+function addGeneratorNode(point, insert=addNode){
     const p = point || defaultPoint(120, 0);
     const providerId = imageApiProviders()[0]?.id || '';
     const model = allImageModels(providerId)[0] || '';
-    return addNode({id:uid('gen'), type:'generator', x:p.x, y:p.y, apiProvider:providerId, model, ratio:'square', resolution:defaultApiImageResolution(model), customRatio:'', customSize:'', customRatioWidth:'', customRatioHeight:'', customWidth:'', customHeight:'', inputs:[]});
+    return insert({id:uid('gen'), type:'generator', x:p.x, y:p.y, apiProvider:providerId, model, ratio:'square', resolution:defaultApiImageResolution(model), customRatio:'', customSize:'', customRatioWidth:'', customRatioHeight:'', customWidth:'', customHeight:'', inputs:[]});
 }
-function addMidjourneyNode(point){
+function addMidjourneyNode(point, insert=addNode){
     const p = point || defaultPoint(140, 0);
-    return addNode({
+    return insert({
         id:uid('mj'), type:'midjourney', x:p.x, y:p.y,
         apiProvider:resolveMidjourneyProviderId(''), mode:'imagine', size:'1:1', version:'6.1', speed:'relax',
         inputs:[], running:false, lastTaskId:'', lastAction:'', lastTaskStatus:'', lastImageCount:0, lastPrompt:'', mjModalTaskId:'', mjModalPrompt:''
     });
 }
-function addAngleNode(point){
+function addAngleNode(point, insert=addNode){
     const p = point || defaultPoint(140, 0);
-    return addNode({id:uid('angle'), type:'angle', x:p.x, y:p.y, inputs:[], ...CanvasAngle.defaults});
+    return insert({id:uid('angle'), type:'angle', x:p.x, y:p.y, inputs:[], ...CanvasAngle.defaults});
 }
 function renderAngleBody(node){
     const wrap = document.createElement('div');
@@ -2669,16 +2688,16 @@ async function runAngleNode(node, opts={}){
         node.runStatus = 'failed';
         node.runError = error.message;
         addGenerationLog({run, outputs:[], error:error.message, runMs:nowMs()-started});
-        if(opts.cascade) throw error;
+        if(opts.cascade || opts.propagateError) throw error;
         showErrorModal(error.message);
     } finally {
         const current = currentNode();
         if(current){ current.running = false; render(); scheduleSave(); }
     }
 }
-function addMsGenNode(point){
+function addMsGenNode(point, insert=addNode){
     const p = point || defaultPoint(140, 0);
-    return addNode({
+    return insert({
         id:uid('msgen'),
         type:'msgen',
         x:p.x,
@@ -2701,9 +2720,9 @@ function addMsGenNode(point){
         running:false
     });
 }
-function addTripoNode(point){
+function addTripoNode(point, insert=addNode){
     const p = point || defaultPoint(150, 0);
-    return addNode({
+    return insert({
         id:uid('tripo'),
         type:'tripo',
         x:p.x,
@@ -2733,11 +2752,11 @@ function addTripoNode(point){
         running:false
     });
 }
-function addVideoNode(point){
+function addVideoNode(point, insert=addNode){
     const p = point || defaultPoint(160, 0);
     const providerId = videoApiProviders()[0]?.id || 'comfly';
     const models = providerVideoModels(providerId);
-    return addNode({
+    return insert({
         id:uid('vid'),
         type:'video',
         x:p.x,
@@ -2759,9 +2778,9 @@ function addVideoNode(point){
         running:false
     });
 }
-function addMiniMaxNode(point){
+function addMiniMaxNode(point, insert=addNode){
     const p = point || defaultPoint(170, 0);
-    return addNode({
+    return insert({
         id:uid('mmx'),
         type:'minimax',
         x:p.x,
@@ -2783,9 +2802,9 @@ function addMiniMaxNode(point){
         running:false
     });
 }
-function addRhNode(point){
+function addRhNode(point, insert=addNode){
     const p = point || defaultPoint(180, 0);
-    return addNode({
+    return insert({
         id:uid('rh'),
         type:'rh',
         x:p.x,
@@ -2816,9 +2835,9 @@ function defaultLTXSegment(start=0, length=120){
         imageRef:null
     };
 }
-function addLTXDirectorNode(point){
+function addLTXDirectorNode(point, insert=addNode){
     const p = point || defaultPoint(200, 0);
-    return addNode({
+    return insert({
         id:uid('ltxdir'),
         type:'ltxDirector',
         x:p.x,
@@ -3216,8 +3235,8 @@ async function runMsGenNode(nodeId, opts={}){
     const msModel = MS_GEN_MODELS[modelKey] || MS_GEN_MODELS.zimage;
     const msModelId = currentMsModelId(modelKey, node);
     const msLoras = modelscopeLorasForModel(msModelId);
-    if(!prompt){ alert(tr('canvas.needPrompt')); return; }
-    if(msModel.supportsImage && !refs.length){ alert(tr('canvas.needImage')); return; }
+    if(!prompt){ return rejectCanvasRun(opts, tr('canvas.needPrompt')); }
+    if(msModel.supportsImage && !refs.length){ return rejectCanvasRun(opts, tr('canvas.needImage')); }
     const count = Math.max(1, Math.min(8, Number(node.count || 1)));
     // 链路中间节点默认不创建 Output；链尾、手动开启或已有 Output 连接时才输出。
     let out = outputForNode(node, 460);
@@ -3297,12 +3316,12 @@ async function runMsGenNode(nodeId, opts={}){
         addGenerationLog({run, outputs:[], runMs:Math.max(...metas.map(m => m.runMs || 0), 0), error:err.message || String(err)});
         if(out) out._pending = (out._pending || []).filter(p => !pendingIds.includes(p.id));
         if(isCascadeAbortError(err)){
-            if(opts.cascade) throw err;
+            if(opts.cascade || opts.propagateError) throw err;
             return;
         }
         node.runStatus = 'failed'; node.runError = err.message || String(err);
         refreshRunNodes(node, out);
-        if(opts.cascade) throw err;
+        if(opts.cascade || opts.propagateError) throw err;
         alert(err.message || tr('canvas.msFailed'));
     }
 }
@@ -3415,11 +3434,12 @@ async function runTripoNode(nodeId, opts={}){
     if(!node || (node.running && !opts.cascade)) return;
     const startedAt = nowMs();
     const collected = tripoCollectInputs(node);
-    if(collected.mode === 'text' && !collected.prompt){ alert(tr('canvas.needPrompt')); return; }
-    if(collected.mode === 'image' && !collected.fileUrls.length){ alert(tr('canvas.needImage')); return; }
-    if(collected.mode === 'multiview' && collected.missing){ alert(tr('canvas.tripoNeedFourViews')); return; }
+    if(collected.mode === 'text' && !collected.prompt){ return rejectCanvasRun(opts, tr('canvas.needPrompt')); }
+    if(collected.mode === 'image' && !collected.fileUrls.length){ return rejectCanvasRun(opts, tr('canvas.needImage')); }
+    if(collected.mode === 'multiview' && collected.missing){ return rejectCanvasRun(opts, tr('canvas.tripoNeedFourViews')); }
     const run = runSnapshot(node, collected.prompt || `[Tripo ${collected.mode}]`, []);
     node.running = true;
+    node.tripoStopped = false;
     node.runStatus = 'running';
     node.runError = '';
     node.tripoTaskStatus = 'queued';
@@ -3470,7 +3490,10 @@ async function runTripoNode(nodeId, opts={}){
         node.runError = wasStopped ? '' : (err.message || String(err));
         node.tripoTaskStatus = '';
         if(!wasStopped) addGenerationLog({run, outputs:[], runMs:nowMs() - startedAt, error:node.runError});
-        if(opts.cascade) throw err;
+        if(wasStopped && node.tripoTaskId && (opts.cascade || opts.propagateError)){
+            err.canvasRunReceipt = {run:'pending', output_node_id:node.id};
+        }
+        if(opts.cascade || opts.propagateError) throw err;
         else if(!wasStopped) alert(node.runError);
     } finally {
         node.running = false;
@@ -3484,6 +3507,7 @@ async function runTripoPostProcess(nodeId, taskType, extra={}){
     if(!node || !originalTaskId){ alert(tr('canvas.tripoNeedResult')); return; }
     if(node.running) return;
     node.running = true;
+    node.tripoStopped = false;
     node.runStatus = 'running';
     node.runError = '';
     node.tripoTaskStatus = 'queued';
@@ -3518,10 +3542,11 @@ async function runTripoPostProcess(nodeId, taskType, extra={}){
         node.runStatus = 'done';
         window.TripoUI?.refreshBalance?.();
     } catch(err){
-        node.runStatus = 'failed';
-        node.runError = err.message || String(err);
+        const stopped = err?.code === 'stopped';
+        node.runStatus = stopped ? 'idle' : 'failed';
+        node.runError = stopped ? '' : (err.message || String(err));
         node.tripoTaskStatus = '';
-        alert(node.runError);
+        if(!stopped) alert(node.runError);
     } finally {
         node.running = false;
         refreshNodes([node.id]);
@@ -3529,8 +3554,10 @@ async function runTripoPostProcess(nodeId, taskType, extra={}){
     }
 }
 function resumeTripoTasks(){
-    nodes.filter(n => n.type === 'tripo' && n.tripoTaskId && ['queued','running'].includes(n.tripoTaskStatus)).forEach(node => {
+    nodes.filter(n => n.type === 'tripo' && !n.running && n.tripoTaskId && ['queued','running'].includes(n.tripoTaskStatus)).forEach(node => {
+        node.running = true;
         node.runStatus = 'running';
+        refreshNodes([node.id]);
         (async () => {
             try {
                 const task = await pollTripoTask(node, node.tripoTaskId);
@@ -3539,8 +3566,9 @@ function resumeTripoTasks(){
                 node.runError = '';
                 window.TripoUI?.refreshBalance?.();
             } catch(err){
-                node.runStatus = 'failed';
-                node.runError = err.message || String(err);
+                const stopped = err?.code === 'stopped';
+                node.runStatus = stopped ? 'idle' : 'failed';
+                node.runError = stopped ? '' : (err.message || String(err));
                 node.tripoTaskStatus = '';
             } finally {
                 node.running = false;
@@ -3881,9 +3909,9 @@ function renderTripoBody(node){
     }
     return wrap;
 }
-function addComfyNode(point){
+function addComfyNode(point, insert=addNode){
     const p = point || defaultPoint(160, 0);
-    return addNode({
+    return insert({
         id:uid('comfy'),
         type:'comfy',
         x:p.x,
@@ -3913,16 +3941,24 @@ function addComfyNode(point){
         inputs:[]
     });
 }
-function addOutputNode(point){
+function addOutputNode(point, insert=addNode){
     const p = point || defaultPoint(260, 0);
-    return addNode({id:uid('out'), type:'output', x:p.x, y:p.y, images:[]});
+    return insert({id:uid('out'), type:'output', x:p.x, y:p.y, images:[]});
+}
+function openBoardCreateMenu(menu, clientX, clientY){
+    const bounds = board.getBoundingClientRect();
+    const gap = 8;
+    menu.style.maxWidth = `${Math.max(0, bounds.width - 2 * gap)}px`;
+    menu.style.maxHeight = `${Math.max(0, bounds.height - 2 * gap)}px`;
+    menu.style.overflowY = 'auto';
+    menu.classList.add('open');
+    menu.style.left = `${Math.max(gap, Math.min(bounds.width - menu.offsetWidth - gap, clientX - bounds.left))}px`;
+    menu.style.top = `${Math.max(gap, Math.min(bounds.height - menu.offsetHeight - gap, clientY - bounds.top))}px`;
 }
 function openCreateMenu(clientX, clientY){
     menuPoint = screenToWorld(clientX, clientY);
     closeLinkCreateMenu();
-    createMenu.style.left = `${clientX}px`;
-    createMenu.style.top = `${clientY}px`;
-    createMenu.classList.add('open');
+    openBoardCreateMenu(createMenu, clientX, clientY);
     refreshIcons();
 }
 function closeCreateMenu(){
@@ -3969,9 +4005,7 @@ function openLinkCreateMenu(originId, originKind, clientX, clientY){
     linkCreateState = state;
     createMenu.classList.remove('open');
     linkCreateMenu.innerHTML = options.map(opt => `<button class="menu-btn" data-link-create="${escapeAttr(opt.type)}"><i data-lucide="${escapeAttr(opt.icon)}" class="w-4 h-4"></i><span>${escapeHtml(opt.label)}</span></button>`).join('');
-    linkCreateMenu.style.left = `${clientX}px`;
-    linkCreateMenu.style.top = `${clientY}px`;
-    linkCreateMenu.classList.add('open');
+    openBoardCreateMenu(linkCreateMenu, clientX, clientY);
     linkCreateMenu.querySelectorAll('[data-link-create]').forEach(btn => {
         btn.onclick = e => {
             e.stopPropagation();
@@ -4311,23 +4345,23 @@ function createLinkedNode(type){
         render();
     }
 }
-function createNodeByType(type, point){
-    if(type === 'image') return addImageNode(point);
-    if(type === 'prompt') return addPromptNode(point);
-    if(type === 'loop') return addLoopNode(point);
-    if(type === 'group') return addGroupNode(point);
-    if(type === 'llm') return addLLMNode(point);
-    if(type === 'generator') return addGeneratorNode(point);
-    if(type === 'midjourney') return addMidjourneyNode(point);
-    if(type === 'angle') return addAngleNode(point);
-    if(type === 'msgen') return addMsGenNode(point);
-    if(type === 'tripo') return addTripoNode(point);
-    if(type === 'video') return addVideoNode(point);
-    if(type === 'minimax') return addMiniMaxNode(point);
-    if(type === 'rh') return addRhNode(point);
-    if(type === 'comfy') return addComfyNode(point);
-    if(type === 'ltxDirector') return addLTXDirectorNode(point);
-    if(type === 'output') return addOutputNode(point);
+function createNodeByType(type, point, insert=addNode){
+    if(type === 'image') return addImageNode(point, insert);
+    if(type === 'prompt') return addPromptNode(point, insert);
+    if(type === 'loop') return addLoopNode(point, insert);
+    if(type === 'group') return addGroupNode(point, insert);
+    if(type === 'llm') return addLLMNode(point, insert);
+    if(type === 'generator') return addGeneratorNode(point, insert);
+    if(type === 'midjourney') return addMidjourneyNode(point, insert);
+    if(type === 'angle') return addAngleNode(point, insert);
+    if(type === 'msgen') return addMsGenNode(point, insert);
+    if(type === 'tripo') return addTripoNode(point, insert);
+    if(type === 'video') return addVideoNode(point, insert);
+    if(type === 'minimax') return addMiniMaxNode(point, insert);
+    if(type === 'rh') return addRhNode(point, insert);
+    if(type === 'comfy') return addComfyNode(point, insert);
+    if(type === 'ltxDirector') return addLTXDirectorNode(point, insert);
+    if(type === 'output') return addOutputNode(point, insert);
     return null;
 }
 function menuAdd(type){
@@ -11435,17 +11469,15 @@ async function runRhNode(nodeId, opts={}){
     const mode = rhCurrentKind(node);
     if(mode === 'model') return runRhModelNode(node, opts);
     node.rhRandomValues = {};
-    if(mode === 'workflow' && !String(node.workflowId || '').trim()){ alert(tr('canvas.rhNeedWorkflowId')); return; }
-    if(mode === 'app' && !String(node.webappId || '').trim()){ alert(tr('canvas.rhNeedWebappId')); return; }
+    if(mode === 'workflow' && !String(node.workflowId || '').trim()){ return rejectCanvasRun(opts, tr('canvas.rhNeedWorkflowId')); }
+    if(mode === 'app' && !String(node.webappId || '').trim()){ return rejectCanvasRun(opts, tr('canvas.rhNeedWebappId')); }
     const selectedEntry = rhCurrentEntry(node);
     if(!selectedEntry){
-        alert(mode === 'workflow' ? '请先在 API 设置里添加 RunningHub 工作流' : '请先在 API 设置里添加 RunningHub 应用');
-        return;
+        return rejectCanvasRun(opts, mode === 'workflow' ? '请先在 API 设置里添加 RunningHub 工作流' : '请先在 API 设置里添加 RunningHub 应用');
     }
     if(mode === 'workflow') await ensureRunningHubWorkflowConfigForNode(node);
     if(!rhActiveFields(node).length){
-        alert(mode === 'workflow' ? '请先在 API 设置里编辑并保存这个 RunningHub 工作流参数' : '请先在 API 设置里编辑并保存这个 RunningHub 应用参数');
-        return;
+        return rejectCanvasRun(opts, mode === 'workflow' ? '请先在 API 设置里编辑并保存这个 RunningHub 工作流参数' : '请先在 API 设置里编辑并保存这个 RunningHub 应用参数');
     }
     const media = rhMediaSources(node);
     let out = outputForNode(node, 500);
@@ -11507,13 +11539,13 @@ async function runRhNode(nodeId, opts={}){
         addGenerationLog({run, outputs:[], runMs:meta.runMs || 0, error:err.message || String(err)});
         if(out) out._pending = (out._pending || []).filter(p => p.id !== pendingId);
         if(isCascadeAbortError(err)){
-            if(opts.cascade) throw err;
+            if(opts.cascade || opts.propagateError) throw err;
             return;
         }
         node.runStatus = 'failed';
         node.runError = err.message || String(err);
         refreshRunNodes(node, out);
-        if(opts.cascade) throw err;
+        if(opts.cascade || opts.propagateError) throw err;
         alert(err.message || tr('canvas.rhFailed'));
     } finally {
         node.running = false;
@@ -11526,8 +11558,7 @@ async function runRhModelNode(node, opts={}){
     const selectedRef = rhSelectedEntryRef(node);
     const model = selectedRef?.id || node.rhModel || node.model || '';
     if(!model){
-        alert('请先在 API 设置里添加 RunningHub 模型 API');
-        return;
+        return rejectCanvasRun(opts, '请先在 API 设置里添加 RunningHub 模型 API');
     }
     node.rhModel = model;
     node.model = model;
@@ -11535,7 +11566,7 @@ async function runRhModelNode(node, opts={}){
     const media = rhMediaSources(node);
     const prompt = media.prompt || '';
     const refs = imageRefsOnly(media.refs || []);
-    if(!prompt && !refs.length){ alert(tr('canvas.needPromptOrImage')); return; }
+    if(!prompt && !refs.length){ return rejectCanvasRun(opts, tr('canvas.needPromptOrImage')); }
     const count = Math.max(1, Math.min(8, Number(node.count || 1)));
     let out = outputForNode(node, 500);
     const run = runSnapshot(node, prompt || 'Edit the reference images.', refs);
@@ -11557,7 +11588,7 @@ async function runRhModelNode(node, opts={}){
         setTimeout(() => { node.running = false; refreshRunNodes(node, out); }, 2000);
     }
     try {
-        const taskInfos = await Promise.all(Array.from({length:count}, () => createCanvasImageTask(payload, {cascadeTargetId})));
+        const {tasks:taskInfos, submissionIssue} = await CanvasSync.submitImageBatch(count, () => createCanvasImageTask(payload, {cascadeTargetId}));
         if(!out){
             let outputs = [];
             for(const task of taskInfos){
@@ -11573,6 +11604,7 @@ async function runRhModelNode(node, opts={}){
             node.running = false;
             refreshRunNodes(node, out);
             scheduleSave();
+            if(submissionIssue) throw new Error(submissionIssue);
             return;
         }
         pendingIds = taskInfos.map(() => uid('p'));
@@ -11591,7 +11623,9 @@ async function runRhModelNode(node, opts={}){
         await saveCanvas();
         const statuses = await Promise.all(taskInfos.map(task => pollCanvasImageTask(task.task_id, {cascadeTargetId})));
         if(statuses.includes('aborted')) throw cascadeAbortError(cascadeStopMessage());
+        if(statuses.includes('missing')) throw new Error('生成结果节点已移除，请检查当前画布');
         if(statuses.includes('failed')) throw new Error(node.runError || tr('canvas.generationFailed'));
+        if(submissionIssue) throw new Error(submissionIssue);
     } catch(err) {
         const remainingPending = pendingIds.map(id => pendingById(out, id)).filter(Boolean);
         const removableIds = remainingPending.filter(p => !(p.failed && p.recoverTaskId)).map(p => p.id);
@@ -11604,7 +11638,7 @@ async function runRhModelNode(node, opts={}){
             node.running = false;
             refreshRunNodes(node, out);
             scheduleSave();
-            if(opts.cascade) throw err;
+            if(opts.cascade || opts.propagateError) throw err;
             return;
         }
         node.runStatus = 'failed';
@@ -11612,8 +11646,15 @@ async function runRhModelNode(node, opts={}){
         node.running = false;
         refreshRunNodes(node, out);
         scheduleSave();
-        if(remainingPending.some(p => p.failed && p.recoverTaskId) && !removableIds.length) return;
-        if(opts.cascade) throw err;
+        if(remainingPending.some(p => p.failed && p.recoverTaskId) && !removableIds.length){
+            if(opts.cascade || opts.propagateError){
+                const recovery = new Error('任务已提交，请在输出节点查询结果');
+                recovery.canvasRunReceipt = {run:'needs_query', output_node_id:out.id};
+                throw recovery;
+            }
+            return;
+        }
+        if(opts.cascade || opts.propagateError) throw err;
         showErrorModal(err.message || tr('canvas.generationFailed'), tr('canvas.apiFailed'));
     }
 }
@@ -12057,7 +12098,7 @@ async function runGenerator(genId, opts={}){
     const sources = orderedSources(gen, generatorSources(gen));
     const prompt = sources.map(s => s.prompt).filter(Boolean).join('\n\n');
     const refs = imageRefsOnly(sources.flatMap(s => s.refs || []));
-    if(!prompt && !refs.length){ alert(tr('canvas.needPromptOrImage')); return; }
+    if(!prompt && !refs.length){ return rejectCanvasRun(opts, tr('canvas.needPromptOrImage')); }
     const count = Math.max(1, Math.min(8, Number(gen.count || 1)));
     let out = outputForNode(gen, 460);
     const run = runSnapshot(gen, prompt || 'Edit the reference images.', refs);
@@ -12079,7 +12120,7 @@ async function runGenerator(genId, opts={}){
         setTimeout(() => { gen.running = false; refreshRunNodes(gen, out); }, 2000);
     }
     try {
-        const taskInfos = await Promise.all(Array.from({length:count}, () => createCanvasImageTask(payload, {cascadeTargetId})));
+        const {tasks:taskInfos, submissionIssue} = await CanvasSync.submitImageBatch(count, () => createCanvasImageTask(payload, {cascadeTargetId}));
         if(!out){
             let outputs = [];
             for(const task of taskInfos){
@@ -12095,6 +12136,7 @@ async function runGenerator(genId, opts={}){
             gen.running = false;
             refreshRunNodes(gen, out);
             scheduleSave();
+            if(submissionIssue) throw new Error(submissionIssue);
             return;
         }
         pendingIds = taskInfos.map(() => uid('p'));
@@ -12113,7 +12155,9 @@ async function runGenerator(genId, opts={}){
         await saveCanvas();
         const statuses = await Promise.all(taskInfos.map(task => pollCanvasImageTask(task.task_id, {cascadeTargetId})));
         if(statuses.includes('aborted')) throw cascadeAbortError(cascadeStopMessage());
+        if(statuses.includes('missing')) throw new Error('生成结果节点已移除，请检查当前画布');
         if(statuses.includes('failed')) throw new Error(gen.runError || tr('canvas.generationFailed'));
+        if(submissionIssue) throw new Error(submissionIssue);
     } catch(err) {
         const remainingPending = pendingIds.map(id => pendingById(out, id)).filter(Boolean);
         const removableIds = remainingPending.filter(p => !(p.failed && p.recoverTaskId)).map(p => p.id);
@@ -12132,8 +12176,15 @@ async function runGenerator(genId, opts={}){
         gen.running = false;
         refreshRunNodes(gen, out);
         scheduleSave();
-        if(remainingPending.some(p => p.failed && p.recoverTaskId) && !removableIds.length) return;
-        if(opts.cascade) throw err;
+        if(remainingPending.some(p => p.failed && p.recoverTaskId) && !removableIds.length){
+            if(opts.cascade || opts.propagateError){
+                const recovery = new Error('任务已提交，请在输出节点查询结果');
+                recovery.canvasRunReceipt = {run:'needs_query', output_node_id:out.id};
+                throw recovery;
+            }
+            return;
+        }
+        if(opts.cascade || opts.propagateError) throw err;
         showErrorModal(err.message || tr('canvas.generationFailed'), tr('canvas.apiFailed'));
     }
 }
@@ -12173,17 +12224,16 @@ async function runMidjourneyNode(nodeId, opts={}){
     const node = nodes.find(item => item.id === nodeId);
     if(!node || (node.running && !opts.cascade)) return;
     const providerId = resolveMidjourneyProviderId(node.apiProvider || '');
-    if(!providerId){ showErrorModal('请先在 API 设置中添加 APIMart 平台。', 'Midjourney'); return; }
+    if(!providerId){ return rejectCanvasRun(opts, '请先在 API 设置中添加 APIMart 平台。', 'Midjourney'); }
     const sources = orderedSources(node, generatorSources(node));
     const prompt = sources.map(source => source.prompt).filter(Boolean).join('\n\n').trim();
     const refs = imageRefsOnly(sources.flatMap(source => source.refs || []));
     const mode = ['imagine','blend','edit'].includes(node.mode) ? node.mode : 'imagine';
     if(mode === 'blend' && (refs.length < 2 || refs.length > 4)){
-        alert('多图融合需要连接 2 到 4 张图片');
-        return;
+        return rejectCanvasRun(opts, '多图融合需要连接 2 到 4 张图片');
     }
-    if(mode !== 'blend' && !prompt){ alert(tr('canvas.needPrompt')); return; }
-    if(mode === 'edit' && !refs.length){ alert('图片编辑需要连接至少一张图片'); return; }
+    if(mode !== 'blend' && !prompt){ return rejectCanvasRun(opts, tr('canvas.needPrompt')); }
+    if(mode === 'edit' && !refs.length){ return rejectCanvasRun(opts, '图片编辑需要连接至少一张图片'); }
     const out = outputForNode(node, 460);
     const run = runSnapshot(node, prompt, refs);
     run.taskLabel = mode === 'blend' ? 'Midjourney 多图融合' : mode === 'edit' ? 'Midjourney 图片编辑' : `Midjourney v${node.version || '6.1'}`;
@@ -12212,7 +12262,7 @@ async function runMidjourneyNode(nodeId, opts={}){
         addGenerationLog({run, outputs:[], runMs:nowMs() - run.startedAt, error:node.runError});
         refreshRunNodes(node, out);
         scheduleSave();
-        if(opts.cascade) throw error;
+        if(opts.cascade || opts.propagateError) throw error;
         showErrorModal(node.runError, 'Midjourney');
     }
 }
@@ -12364,7 +12414,7 @@ async function runVideoNode(nodeId, opts={}){
     const audioRefs = audioRefsOnly(mediaRefs);
     if(node.useFrameRoles && refs[0]) refs[0] = {...refs[0], role:'first_frame'};
     if(node.useFrameRoles && refs[1]) refs[1] = {...refs[1], role:'last_frame'};
-    if(!prompt){ alert(tr('canvas.videoNeedsPrompt')); return; }
+    if(!prompt){ return rejectCanvasRun(opts, tr('canvas.videoNeedsPrompt')); }
     let out = outputForNode(node, 460);
     const pendingId = uid('p');
     const run = runSnapshot(node, prompt, refs);
@@ -12414,12 +12464,12 @@ async function runVideoNode(nodeId, opts={}){
         addGenerationLog({run, outputs:[], runMs:meta.runMs || 0, error:err.message || String(err)});
         if(out) out._pending = (out._pending || []).filter(p => p.id !== pendingId);
         if(isCascadeAbortError(err)){
-            if(opts.cascade) throw err;
+            if(opts.cascade || opts.propagateError) throw err;
             return;
         }
         node.runStatus = 'failed'; node.runError = err.message || String(err);
         refreshRunNodes(node, out);
-        if(opts.cascade) throw err;
+        if(opts.cascade || opts.propagateError) throw err;
         alert(err.message || tr('canvas.videoFailed'));
     } finally {
         node.running = false;
@@ -12608,9 +12658,7 @@ async function runMiniMaxNode(nodeId, opts={}){
     };
     if(!media.prompt){
         const msg = 'MiniMax 需要连接提示词';
-        if(opts.cascade) throw new Error(msg);
-        alert(msg);
-        return;
+        return rejectCanvasRun(opts, msg);
     }
     const engine = miniMaxEngine(node);
     let out = outputForNode(node, 500);
@@ -12661,13 +12709,13 @@ async function runMiniMaxNode(nodeId, opts={}){
         addGenerationLog({run, outputs:[], runMs:meta.runMs || 0, error:miniMaxLogError(err, engine)});
         if(out) out._pending = (out._pending || []).filter(p => p.id !== pendingId);
         if(isCascadeAbortError(err)){
-            if(opts.cascade) throw err;
+            if(opts.cascade || opts.propagateError) throw err;
             return;
         }
         node.runStatus = 'failed';
         node.runError = readable;
         refreshRunNodes(node, out);
-        if(opts.cascade) throw err;
+        if(opts.cascade || opts.propagateError) throw err;
         showErrorModal(readable, 'MiniMax H3');
     } finally {
         node.running = false;
@@ -12766,7 +12814,7 @@ function ltxRefreshTimelineEditor(node){
     node._ltxEditor.commitChanges?.(true);
     node._ltxEditor.render?.();
 }
-function ltxSyncConnectedImagesToTimeline(node){
+function ltxSyncConnectedImagesToTimeline(node, {deferRefresh=false}={}){
     if(!node || node.type !== 'ltxDirector') return;
     const hadTimeline = Boolean(node.ltxTimelineData);
     const sources = orderedSources(node, generatorSources(node));
@@ -12820,8 +12868,10 @@ function ltxSyncConnectedImagesToTimeline(node){
     }
     const prevTimeline = node.ltxTimelineData;
     node.ltxTimelineData = JSON.stringify({segments: allSegs, audioSegments: timeline.audioSegments || []});
-    ltxRefreshTimelineEditor(node);
-    if(hadTimeline && node.ltxTimelineData !== prevTimeline) scheduleSave();
+    if(!deferRefresh){
+        ltxRefreshTimelineEditor(node);
+        if(hadTimeline && node.ltxTimelineData !== prevTimeline) scheduleSave();
+    }
 }
 function bindLTXParamsRow(container, node){
     const row = container.querySelector('[data-ltx-params]');
@@ -13258,14 +13308,12 @@ async function runLTXDirectorNode(nodeId, opts={}){
     if(!globalPrompt && !hasSegPrompt && !hasImageSeg){
         const msg = tr('canvas.needPromptOrImage');
         setStatus(msg);
-        showErrorModal(msg, tr('canvas.ltxFailed'));
-        return;
+        return rejectCanvasRun(opts, msg, tr('canvas.ltxFailed'));
     }
     if(segments.some(s => s.type === 'image' && !s.imageFile && !s.imageB64)){
         const msg = tr('canvas.ltxImageSegNeedRef');
         setStatus(msg);
-        showErrorModal(msg, tr('canvas.ltxFailed'));
-        return;
+        return rejectCanvasRun(opts, msg, tr('canvas.ltxFailed'));
     }
     ltxDirectorSyncSeconds(node);
     let out = outputForNode(node, 520);
@@ -13312,13 +13360,13 @@ async function runLTXDirectorNode(nodeId, opts={}){
         if(out) out._pending = (out._pending || []).filter(p => p.id !== pendingId);
         addGenerationLog({run, outputs:[], runMs:meta.runMs || 0, error:err.message || String(err)});
         if(isCascadeAbortError(err)){
-            if(opts.cascade) throw err;
+            if(opts.cascade || opts.propagateError) throw err;
             return;
         }
         node.runStatus = 'failed';
         node.runError = err.message || String(err);
         refreshRunNodes(node, out);
-        if(opts.cascade) throw err;
+        if(opts.cascade || opts.propagateError) throw err;
         showErrorModal(err.message || tr('canvas.ltxFailed'), tr('canvas.ltxFailed'));
     } finally {
         if(!opts.cascade){
@@ -13340,10 +13388,10 @@ async function runComfyNode(nodeId, opts={}){
     const customVideoFields = mode === 'custom' ? comfyFields(node, 'video') : [];
     const customAudioFields = mode === 'custom' ? comfyFields(node, 'audio') : [];
     const customPromptFields = mode === 'custom' ? comfyFields(node, 'prompt') : [];
-    if((mode === 'text' || (mode === 'custom' && customPromptFields.length)) && !prompt){ alert(tr('canvas.needPrompt')); return; }
-    if((mode !== 'text' && mode !== 'custom' && !refs.length) || (mode === 'custom' && refs.length < customImageFields.length)){ alert(tr('canvas.needImage')); return; }
-    if(mode === 'custom' && videoRefsOnly(allRefs).length < customVideoFields.length){ alert(langIsEn() ? 'Please connect enough video inputs for this ComfyUI workflow.' : '请为这个 ComfyUI 工作流连接足够的视频输入'); return; }
-    if(mode === 'custom' && audioRefsOnly(allRefs).length < customAudioFields.length){ alert(langIsEn() ? 'Please connect enough audio inputs for this ComfyUI workflow.' : '请为这个 ComfyUI 工作流连接足够的音频输入'); return; }
+    if((mode === 'text' || (mode === 'custom' && customPromptFields.length)) && !prompt){ return rejectCanvasRun(opts, tr('canvas.needPrompt')); }
+    if((mode !== 'text' && mode !== 'custom' && !refs.length) || (mode === 'custom' && refs.length < customImageFields.length)){ return rejectCanvasRun(opts, tr('canvas.needImage')); }
+    if(mode === 'custom' && videoRefsOnly(allRefs).length < customVideoFields.length){ return rejectCanvasRun(opts, langIsEn() ? 'Please connect enough video inputs for this ComfyUI workflow.' : '请为这个 ComfyUI 工作流连接足够的视频输入'); }
+    if(mode === 'custom' && audioRefsOnly(allRefs).length < customAudioFields.length){ return rejectCanvasRun(opts, langIsEn() ? 'Please connect enough audio inputs for this ComfyUI workflow.' : '请为这个 ComfyUI 工作流连接足够的音频输入'); }
     let out = outputForNode(node, 480);
     const pendingId = uid('p');
     const run = runSnapshot(node, prompt, refs);
@@ -13478,12 +13526,12 @@ async function runComfyNode(nodeId, opts={}){
         if(out) out._pending = (out._pending||[]).filter(p => p.id !== pendingId);
         if(isCascadeAbortError(err)){
             refreshRunNodes(node, out);
-            if(opts.cascade) throw err;
+            if(opts.cascade || opts.propagateError) throw err;
             return;
         }
         node.runStatus = 'failed'; node.runError = err.message || String(err);
         refreshRunNodes(node, out);
-        if(opts.cascade) throw err;
+        if(opts.cascade || opts.propagateError) throw err;
         alert(err.message || actionFailed('canvas.comfyGenerate'));
     }
 }
@@ -13513,7 +13561,8 @@ async function callCanvasLLM(node, message, messages=[], options={}){
         }
         return r.json();
     });
-    return result.text || '';
+    if(typeof result.text !== 'string' || !result.text.trim()) throw new Error('模型未返回文本');
+    return result.text;
 }
 async function runLLMNode(nodeId, opts={}){
     const node = nodes.find(n => n.id === nodeId);
@@ -13521,8 +13570,8 @@ async function runLLMNode(nodeId, opts={}){
     const cascadeTargetId = cascadeTargetIdFromOptions(opts);
     const input = llmInputText(node) || node.userInput || '';
     if(!input){
-        if(opts.cascade) throw new Error('LLM 缺少提示词输入');
-        alert(tr('canvas.needPromptToLLM')); return;
+        if(opts.cascade || opts.propagateError) throw new Error('LLM 缺少提示词输入');
+        return rejectCanvasRun(opts, tr('canvas.needPromptToLLM'));
     }
     if(!opts.cascade){ node.running = true; refreshNodes([node.id]); }
     try {
@@ -13535,12 +13584,12 @@ async function runLLMNode(nodeId, opts={}){
         if(!opts.cascade) node.running = false;
         if(isCascadeAbortError(err)){
             refreshNodes([node.id]);
-            if(opts.cascade) throw err;
+            if(opts.cascade || opts.propagateError) throw err;
             return;
         }
         node.runStatus = 'failed'; node.runError = err.message || String(err);
         refreshNodes([node.id]);
-        if(opts.cascade) throw err;
+        if(opts.cascade || opts.propagateError) throw err;
         alert(err.message || 'LLM 运行失败');
     }
 }
@@ -13622,6 +13671,11 @@ function bindCascadeButtons(wrap, nodeId){
     });
 }
 // —— 一键运行：从目标节点反向追溯到所有上游生成节点，按拓扑顺序串行执行 ——
+function rejectCanvasRun(opts, message, modalTitle){
+    if(opts.cascade || opts.propagateError) throw new Error(message);
+    if(modalTitle) showErrorModal(message, modalTitle);
+    else alert(message);
+}
 function runCascadeNodeByType(node, opts={}){
     const runOpts = {cascade:true, ...opts};
     if(node.type === 'generator') return runGenerator(node.id, runOpts);
@@ -13717,10 +13771,10 @@ function computeConnectedWorkflowOrder(anchorId){
     nodes.filter(n => connected.has(n.id) && runTypes.includes(n.type)).forEach(n => visit(n.id));
     return order;
 }
-async function runCanvasGenerate(nodeId){
+async function runCanvasGenerate(nodeId, opts={}){
     const node = nodes.find(n => n.id === nodeId);
     if(!node || node.running || cascadeRunningIds.has(nodeId)) return;
-    return runCascadeNodeByType(node, {cascade:false});
+    return runCascadeNodeByType(node, {...opts, cascade:false});
 }
 function computeCascadeOrder(targetId){
     const visited = new Set();
@@ -13775,12 +13829,15 @@ function cascadeUiNodeIds(targetId, order=null){
     if(loop?.node?.id) ids.add(loop.node.id);
     return [...ids].filter(Boolean);
 }
-async function runNodeCascade(nodeId){
+async function runNodeCascade(nodeId, opts={}){
     const target = nodes.find(n => n.id === nodeId);
-    if(!target) return;
-    if(target.running){ alert('当前节点正在运行'); return; }
+    if(!target) return rejectCanvasRun(opts, '节点已移除');
+    if(target.running){ return rejectCanvasRun(opts, '当前节点正在运行'); }
     const order = computeCascadeOrder(nodeId);
-    if(!order.length){ alert('没有可运行的生成节点'); return; }
+    if(!order.length){ return rejectCanvasRun(opts, '没有可运行的生成节点'); }
+    if(opts.propagateError && order.some(id => nodes.find(n => n.id === id)?.running || [...cascadeContexts.values()].some(ctx => ctx.status === 'running' && ctx.order?.includes(id)))){
+        throw new Error('链路中已有节点在运行');
+    }
     const loop = resolveCascadeLoop(nodeId);
     const totalRounds = loop?.count || 1;
     const startIdx = Math.max(1, Number(loop?.node?.loopStart) || 1);
@@ -13815,7 +13872,12 @@ async function runNodeCascade(nodeId){
                 node.runStatus = 'running';
                 node._cascadeIdx = `${order.indexOf(id)+1}/${order.length} · ${index}/${endIdx}`;
                 refreshNodes([id]);
-                await runCascadeNodeWithLoopContext(node, loopCtx, {cascadeTargetId:nodeId});
+                try {
+                    await runCascadeNodeWithLoopContext(node, loopCtx, {cascadeTargetId:nodeId});
+                } catch(error){
+                    error.cascadeNodeId = node.id;
+                    throw error;
+                }
                 ensureCascadeActive(nodeId, ctx.message);
                 node.runStatus = 'done';
                 refreshNodes([id]);
@@ -13833,13 +13895,15 @@ async function runNodeCascade(nodeId){
             const err = failed.reason || new Error('parallel loop failed');
             if(isCascadeAbortError(err)){
                 finalizeCascade(nodeId, 'stopped', {order});
+                if(opts.propagateError) throw err;
                 return;
             }
-            const node = nodes.find(n => n.id === ctx.currentNodeId) || nodes.find(n => n.id === nodeId) || target;
+            const node = nodes.find(n => n.id === err.cascadeNodeId) || nodes.find(n => n.id === nodeId) || target;
             node.runStatus = 'failed';
             node.runError = err.message || String(err);
             node._cascadeFailed = true;
             finalizeCascade(nodeId, 'failed', {order});
+            if(opts.propagateError) throw err;
             return;
         }
         finalizeCascade(nodeId, 'done', {order});
@@ -13872,6 +13936,7 @@ async function runNodeCascade(nodeId){
                 loopContext = null;
                 if(isCascadeAbortError(err)){
                     finalizeCascade(nodeId, 'stopped', {order});
+                    if(opts.propagateError) throw err;
                     return;
                 }
                 node.runStatus = 'failed';
@@ -13882,6 +13947,7 @@ async function runNodeCascade(nodeId){
                     if(n2){ n2.runStatus = ''; n2._cascadeIdx = ''; }
                 }
                 finalizeCascade(nodeId, 'failed', {order});
+                if(opts.propagateError) throw err;
                 return;
             }
         }
@@ -14403,15 +14469,20 @@ async function queryRecoverPendingOutput(pendingId){
     pending.recoverTaskId = taskId;
     refreshNodes([out.id]);
     try {
-        const res = await fetch('/api/image-task-query', {
-            method:'POST',
-            headers:{'Content-Type':'application/json'},
-            body:JSON.stringify({provider_id:providerIdForPending(pending), task_id:taskId})
-        });
-        if(!res.ok) throw new Error(await responseErrorMessage(res, '查询失败'));
-        const data = await res.json();
+        let data;
+        if(pending.jimengSubmitId){
+            data = await queryCanvasJimengTask(pending);
+        } else {
+            const res = await fetch('/api/image-task-query', {
+                method:'POST',
+                headers:{'Content-Type':'application/json'},
+                body:JSON.stringify({provider_id:providerIdForPending(pending), task_id:taskId})
+            });
+            if(!res.ok) throw new Error(await responseErrorMessage(res, '查询失败'));
+            data = await res.json();
+        }
         if(data.status === 'succeeded'){
-            completeRecoverPendingOutput(out, pending, data);
+            completeRecoverPendingOutput(out, pending, pending.jimengSubmitId ? data.result : data);
             return;
         }
         if(data.status === 'failed'){
@@ -14434,22 +14505,74 @@ async function queryRecoverPendingOutput(pendingId){
     }
 }
 function sleep(ms){ return new Promise(resolve => setTimeout(resolve, ms)); }
+const CLASSIC_JIMENG_POLL_INTERVAL = 60000;
+const CLASSIC_JIMENG_POLL_LIMIT = 1440;
+
+async function queryCanvasJimengTask(pending, options={}){
+    const submitId = pending.jimengSubmitId;
+    const res = await cascadeFetch('/api/jimeng/query-media', {
+        method:'POST',
+        headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({submit_id:submitId, kind:pending.jimengKind || 'image'})
+    }, options);
+    if(!res.ok) throw new Error(await responseErrorMessage(res, '即梦任务查询失败'));
+    const data = await res.json();
+    if(data.status === 'pending' || data.status === 'failed') return data;
+    if(data.status === 'succeeded'){
+        const images = Array.isArray(data.urls) ? data.urls.filter(url => typeof url === 'string' && url.trim()) : [];
+        if(images.length) return {status:'succeeded', result:{images, task_id:submitId, provider_id:pending.providerId || 'jimeng'}};
+    }
+    throw new Error(`即梦任务没有返回可用的图片结果，任务 ID：${submitId}`);
+}
+
+async function queryCanvasImageTask(taskId, pending, options={}){
+    if(pending.jimengSubmitId) return queryCanvasJimengTask(pending, options);
+    const res = await cascadeFetch(`/api/canvas-image-tasks/${encodeURIComponent(taskId)}`, {}, options);
+    if(!res.ok){
+        if(res.status === 404) throw new Error(cascadeBackendRestartMessage());
+        throw new Error(await responseErrorMessage(res, tr('canvas.generationFailed')));
+    }
+    const data = await res.json();
+    if(data.status === 'jimeng_pending'){
+        const submitId = String(data.submit_id || '').trim();
+        if(!submitId) throw new Error('即梦排队任务没有返回任务 ID，无法查询结果');
+        pending.jimengSubmitId = submitId;
+        pending.jimengKind = data.kind || 'image';
+        setStatus(data.message || '即梦云端排队中');
+    }
+    return data;
+}
+
+function canvasImageTaskPollDelay(pending, jimengWaits){
+    if(!pending.jimengSubmitId) return 1800;
+    if(jimengWaits > CLASSIC_JIMENG_POLL_LIMIT){
+        throw new Error(`即梦任务仍未完成，任务 ID：${pending.jimengSubmitId}`);
+    }
+    return CLASSIC_JIMENG_POLL_INTERVAL;
+}
+
 async function pollCanvasImageTask(taskId, options={}){
     if(!taskId) return 'failed';
-    if(activeCanvasTaskPolls.has(taskId)) return 'running';
-    activeCanvasTaskPolls.add(taskId);
+    if(activeCanvasTaskPolls.has(taskId)) return activeCanvasTaskPolls.get(taskId);
+    const polling = followCanvasImageTask(taskId, options);
+    activeCanvasTaskPolls.set(taskId, polling);
     try {
+        return await polling;
+    } finally {
+        activeCanvasTaskPolls.delete(taskId);
+    }
+}
+async function followCanvasImageTask(taskId, options){
+    try {
+        let jimengWaits = 0;
         while(true){
             const found = findPendingTask(taskId);
             if(!found) return 'missing';
             const cascadeTargetId = String(options?.cascadeTargetId || found?.pending?.cascadeTargetId || '');
             if(cascadeTargetId) ensureCascadeActive(cascadeTargetId);
-            const res = await cascadeFetch(`/api/canvas-image-tasks/${encodeURIComponent(taskId)}`, {}, {cascadeTargetId});
-            if(!res.ok){
-                if(res.status === 404) throw new Error(cascadeBackendRestartMessage());
-                throw new Error(await responseErrorMessage(res, tr('canvas.generationFailed')));
-            }
-            const data = await res.json();
+            const {pending} = found;
+            const data = await queryCanvasImageTask(taskId, pending, {cascadeTargetId});
+            if(data.status === 'jimeng_pending') scheduleSave();
             if(data.status === 'succeeded'){
                 completeCanvasImageTask(taskId, data.result || {});
                 return 'succeeded';
@@ -14458,31 +14581,30 @@ async function pollCanvasImageTask(taskId, options={}){
                 failCanvasImageTask(taskId, data.error || tr('canvas.generationFailed'), data);
                 return 'failed';
             }
-            await sleep(1800);
+            if(pending.jimengSubmitId) jimengWaits++;
+            await sleep(canvasImageTaskPollDelay(pending, jimengWaits));
         }
     } catch(err) {
-        const message = normalizeCanvasTaskError(err, tr('canvas.generationFailed'));
         if(isCascadeAbortError(err)) return 'aborted';
-        failCanvasImageTask(taskId, message);
+        const pending = findPendingTask(taskId)?.pending;
+        const submitId = pending?.jimengSubmitId;
+        const message = submitId ? (err.message || '即梦任务查询失败') : normalizeCanvasTaskError(err, tr('canvas.generationFailed'));
+        failCanvasImageTask(taskId, message, submitId ? {upstream_task_id:submitId} : {});
         return 'failed';
-    } finally {
-        activeCanvasTaskPolls.delete(taskId);
     }
 }
 async function waitCanvasImageTaskResult(taskId, options={}){
     if(!taskId) throw new Error(tr('canvas.generationFailed'));
+    const pending = {};
+    let jimengWaits = 0;
     while(true){
         const cascadeTargetId = cascadeTargetIdFromOptions(options);
         if(cascadeTargetId) ensureCascadeActive(cascadeTargetId);
-        const res = await cascadeFetch(`/api/canvas-image-tasks/${encodeURIComponent(taskId)}`, {}, {cascadeTargetId});
-        if(!res.ok){
-            if(res.status === 404) throw new Error(cascadeBackendRestartMessage());
-            throw new Error(await responseErrorMessage(res, tr('canvas.generationFailed')));
-        }
-        const data = await res.json();
+        const data = await queryCanvasImageTask(taskId, pending, {cascadeTargetId});
         if(data.status === 'succeeded') return data.result || {};
         if(data.status === 'failed') throw new Error(data.error || tr('canvas.generationFailed'));
-        await sleep(1800);
+        if(pending.jimengSubmitId) jimengWaits++;
+        await sleep(canvasImageTaskPollDelay(pending, jimengWaits));
     }
 }
 function completeCanvasImageTask(taskId, result){
@@ -16042,24 +16164,25 @@ function nearestPort(clientX, clientY, kind){
     });
     return bestDistance <= 48 ? best : null;
 }
-function wouldCreateGeneratorCycle(fromId, toId){
+function canvasOutgoingIds(links){
+    const outgoing = new Map();
+    for(const {from,to} of links){
+        if(!outgoing.has(from)) outgoing.set(from,[]);
+        outgoing.get(from).push(to);
+    }
+    return outgoing;
+}
+function wouldCreateGeneratorCycle(fromId, toId, outgoing=canvasOutgoingIds(connections)){
     const seen = new Set();
-    const walk = id => {
+    const pending = [toId];
+    while(pending.length){
+        const id = pending.pop();
         if(id === fromId) return true;
-        if(seen.has(id)) return false;
+        if(seen.has(id)) continue;
         seen.add(id);
-        for(const c of connections.filter(x => x.from === id)){
-            if(walk(c.to)) return true;
-            const next = nodes.find(n => n.id === c.to);
-            if(next?.type === 'output'){
-                for(const cc of connections.filter(x => x.from === next.id)){
-                    if(walk(cc.to)) return true;
-                }
-            }
-        }
-        return false;
-    };
-    return walk(toId);
+        for(const next of outgoing.get(id) || []) pending.push(next);
+    }
+    return false;
 }
 function canConnect(fromId, toId){
     if(!fromId || !toId || fromId === toId) return false;
@@ -16137,21 +16260,9 @@ function connectedClusterIds(seedId){
     }
     return [...seen];
 }
-function canvasArrangeAtomicIds(ids){
-    const out = new Set((ids || []).filter(id => nodes.some(n => n.id === id)));
-    let changed = true;
-    while(changed){
-        changed = false;
-        nodes.filter(n => (n.type === 'group' || n.type === 'promptGroup') && Array.isArray(n.items)).forEach(group => {
-            (group.items || []).forEach(itemId => {
-                if(!out.has(itemId)) return;
-                out.delete(itemId);
-                out.add(group.id);
-                changed = true;
-            });
-        });
-    }
-    return [...out];
+function canvasArrangeAtoms(ids){
+    return window.CanvasSync.arrangeAtoms(ids, nodes, node =>
+        (node.type === 'group' || node.type === 'promptGroup') && Array.isArray(node.items) ? node.items : []);
 }
 function translateCanvasNodeWithMembers(node, dx, dy, seen=new Set()){
     if(!node || seen.has(node.id)) return;
@@ -16159,7 +16270,8 @@ function translateCanvasNodeWithMembers(node, dx, dy, seen=new Set()){
     node.x = Math.round((Number(node.x) || 0) + dx);
     node.y = Math.round((Number(node.y) || 0) + dy);
     if(node.type === 'group' || node.type === 'promptGroup'){
-        (node.items || []).forEach(id => translateCanvasNodeWithMembers(nodes.find(n => n.id === id), dx, dy, seen));
+        const items = Array.isArray(node.items) ? node.items : [];
+        items.forEach(id => translateCanvasNodeWithMembers(nodes.find(n => n.id === id), dx, dy, seen));
     }
 }
 function moveCanvasNodeAtom(node, x, y){
@@ -16167,32 +16279,13 @@ function moveCanvasNodeAtom(node, x, y){
     const dy = Math.round(y - (Number(node.y) || 0));
     translateCanvasNodeWithMembers(node, dx, dy);
 }
-function arrangeIdsByConnections(ids){
-    const idSet = new Set(canvasArrangeAtomicIds(ids));
-    const selectedNodes = [...idSet].map(id => nodes.find(n => n.id === id)).filter(Boolean);
+function arrangeIdsByConnections({ids, atomFor}){
+    const selectedNodes = ids.map(id => nodes.find(n => n.id === id)).filter(Boolean);
     if(selectedNodes.length < 2) return false;
     const rects = selectedNodes.map(n => ({node:n, rect:nodeRect(n)}));
-    const startX = Math.min(...rects.map(item => item.rect.x));
-    const startY = Math.min(...rects.map(item => item.rect.y));
-    const internal = connections.filter(c => idSet.has(c.from) && idSet.has(c.to));
-    const depth = new Map(selectedNodes.map(n => [n.id, 0]));
-    if(internal.length){
-        const indegree = new Map(selectedNodes.map(n => [n.id, 0]));
-        internal.forEach(c => indegree.set(c.to, (indegree.get(c.to) || 0) + 1));
-        const roots = [...indegree.entries()].filter(([, n]) => n === 0).map(([id]) => id);
-        const queue = roots.length ? roots.slice() : [selectedNodes[0].id];
-        const seen = new Set(queue);
-        while(queue.length){
-            const id = queue.shift();
-            internal.filter(c => c.from === id).forEach(c => {
-                depth.set(c.to, Math.max(depth.get(c.to) || 0, (depth.get(id) || 0) + 1));
-                if(!seen.has(c.to)){
-                    seen.add(c.to);
-                    queue.push(c.to);
-                }
-            });
-        }
-    }
+    const startX = Math.min(...rects.map(item => Number(item.rect.x) || 0));
+    const startY = Math.min(...rects.map(item => Number(item.rect.y) || 0));
+    const depth = window.CanvasSync.arrangeDepths(ids, connections, atomFor);
     const groups = new Map();
     selectedNodes.forEach(n => {
         const d = depth.get(n.id) || 0;
@@ -16218,10 +16311,10 @@ function arrangeIdsByConnections(ids){
 function arrangeSelectedCanvasNodes(){
     if(!canvas || !selected.size) return;
     const explicit = [...selected].filter(id => nodes.some(n => n.id === id));
-    const ids = canvasArrangeAtomicIds(explicit.length > 1 ? explicit : connectedClusterIds(explicit[0]));
-    if(ids.length < 2) return;
+    const layout = canvasArrangeAtoms(explicit.length > 1 ? explicit : connectedClusterIds(explicit[0]));
+    if(layout.ids.length < 2) return;
     pushUndo();
-    if(!arrangeIdsByConnections(ids)) return;
+    if(!arrangeIdsByConnections(layout)) return;
     render();
     scheduleSave();
 }
@@ -16244,7 +16337,7 @@ function handoffExistingInputsToGroup(group, children){
     });
     return true;
 }
-function updateGroupMembership(movedNodes){
+function updateGroupMembership(movedNodes, {deferRefresh=false}={}){
     const pairs = [
         {childType:'image', groupType:'group'},
         {childType:'prompt', groupType:'group'},
@@ -16294,7 +16387,7 @@ function updateGroupMembership(movedNodes){
             }
         });
     });
-    if(changed){
+    if(changed && !deferRefresh){
         syncGeneratorInputs();
         refreshGeneratorInputViews();
         render();
@@ -16662,7 +16755,7 @@ board.addEventListener('mousedown', e => {
     closeCreateMenu();
 });
 board.onwheel = e => {
-    if(!canvas) return;
+    if(!canvas || e.target.closest?.('#createMenu, #linkCreateMenu')) return;
     e.preventDefault();
     const before = screenToWorld(e.clientX, e.clientY);
     viewport.scale = viewport.scale * (e.deltaY > 0 ? .92 : 1.08);
@@ -16751,6 +16844,11 @@ window.addEventListener('keydown', e => {
         return;
     }
     if(e.key === 'Escape' && outputLightbox.classList.contains('open')) { closeOutputLightbox(); return; }
+    if(e.key === 'Escape' && (createMenu.classList.contains('open') || linkCreateMenu.classList.contains('open'))){
+        e.preventDefault();
+        closeCreateMenu();
+        return;
+    }
     if(!e.ctrlKey && !e.metaKey && !e.altKey && key === 'z' && !isEditableTarget(e.target)
         && !document.getElementById('imageEditModal')?.classList.contains('open')
         && !promptTemplateModal?.classList.contains('open')

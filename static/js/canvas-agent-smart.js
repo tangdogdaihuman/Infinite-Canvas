@@ -20,8 +20,8 @@
         'smart-minimax':{minimaxEngine:'option', duration:'number:1:120', aspectRatio:'option', megapixels:'number:0.1:8'},
         'smart-tripo':tripo
     };
-    function create(type, x, y){
-        const options = {select:false};
+    function newNode(type, x, y){
+        const options = {detached:true};
         switch(type){
             case 'smart-image': return createNode(x, y, [], options);
             case 'smart-prompt': return createPromptNode(x, y, options);
@@ -35,13 +35,16 @@
     function update(node, fields){
         const oldX = node.x, oldY = node.y;
         const runSettings = {};
+        const usesGenerationSettings = isSmartImageNode(node) || isSmartGroupNode(node);
         for(const [key, value] of Object.entries(fields)){
-            if(Object.hasOwn(generation, key)) runSettings[key] = value;
+            if(usesGenerationSettings && Object.hasOwn(generation, key)) runSettings[key] = value;
             else if(key === 'promptDraftText') setPromptDraftForNode(node, value);
+            else if(key === 'variablePrompt') setSmartLoopPromptFieldValues(node, splitSmartPromptItems(value));
             else if(key === 'url'){
+                if(node.images?.[0]?.url === value) continue;
                 const image = {url:value, name:value.split('/').pop()};
                 image.kind = mediaKindForItem(image);
-                node.images = [image];
+                node.images = [image, ...(Array.isArray(node.images) ? node.images.slice(1) : [])];
             } else node[key] = value;
         }
         if(Object.keys(runSettings).length){
@@ -97,39 +100,80 @@
         }
     }
     async function run(node, cascade){
-        if(smartNodeInFlight(node)) throw Error('节点正在运行');
+        const pendingNodes = cascade ? [node] : [node, ...(canvas.connections || [])
+            .filter(link => link.from === node.id && link.kind === 'flow')
+            .map(link => nodes.find(item => item.id === link.to)).filter(Boolean)];
+        for(const output of pendingNodes){
+            if(output.jimengPending || smartPendingTasks(output).length || output.pending){
+                return {run:smartRecoverableImageTask(output) ? 'needs_query' : 'pending', output_node_id:output.id};
+            }
+        }
+        if(node.running || smartNodeInFlight(node)) throw Error('节点正在运行');
         if(cascade){
-            if(!canRunSmartCascade(node) || smartCascadeAnyRunning()) throw Error('当前节点无法启动级联运行');
-            return runSmartCascade(node);
+            if(smartCascadeAnyRunning()) throw Error('当前已有链路正在运行');
+            return runSmartCascade(node, {propagateError:true});
         }
         switch(node.type){
             case 'smart-angle': return runSmartAngleNode(node);
             case 'smart-prompt':
                 if(!promptNodeLLMInputText(node).trim()) throw Error('提示词节点需要输入文本');
-                return runPromptLLMNode(node.id);
-            case 'smart-tripo': return runSmartTripoNode(node.id);
-            case 'smart-minimax': return runMinimaxNode(node.id);
+                return runPromptLLMNode(node.id, {propagateError:true});
+            case 'smart-tripo': return runSmartTripoNode(node.id, {propagateError:true});
+            case 'smart-minimax': return runMinimaxNode(node.id, {propagateError:true});
         }
         if(!isSmartRunnableNode(node)) throw Error('此节点没有独立的运行操作');
         clearSelection();
         selectedId = node.id;
         render();
         updateComposer();
-        if(smartRunNeedsPrompt(settings) && !buildPromptRequest(node, null, true, smartLoopContext).prompt.trim()) throw Error('节点需要提示词或上游输入');
-        return runGeneration();
+        return runGeneration({propagateError:true});
     }
     install({
         kind:'smart', defaultType:'smart-image', types, canvas:() => canvas, nodes:() => nodes,
         selected:selectedNodeIds, connections:() => canvas?.connections || [],
         element:node => world.querySelector(`.image-node[data-id="${CSS.escape(node.id)}"]`),
-        values(node){
+        values(node, detail){
             const values = {...node};
-            if(isSmartRunnableNode(node)) Object.assign(values, smartSettingsForNode(node));
+            if(detail && isSmartRunnableNode(node)) Object.assign(values, smartSettingsForNode(node));
             if(isSmartImageNode(node)) values.url = node.images?.[0]?.url;
             return values;
         },
+        size(node){
+            const {width,height} = nodeRect(node);
+            return {width,height};
+        },
+        viewport(){
+            const scale = viewport.scale || 1;
+            return {x:-viewport.x/scale, y:-viewport.y/scale, width:shell.clientWidth/scale, height:shell.clientHeight/scale, scale};
+        },
         center:() => screenToWorld({clientX:window.innerWidth / 2, clientY:window.innerHeight / 2}),
-        beforeEdit:pushUndo, create, update, connect, disconnect, duplicate, remove:node => deleteNode(node.id), run,
+        beforeEdit:pushUndo, isGroup:isSmartGroupNode, update, connect, disconnect, duplicate, remove:node => deleteNode(node.id), run,
+        create(type,x,y){
+            const node = newNode(type,x,y);
+            pushUndo();
+            nodes.push(node);
+            return node;
+        },
+        makeNode(type,x,y,fields){
+            const node = newNode(type,x,y);
+            update(node,fields);
+            return node;
+        },
+        withDraftGraph(draftNodes,draftLinks,prepare){
+            const liveNodes = nodes, liveCanvas = canvas;
+            try {
+                nodes = draftNodes;
+                canvas = {...liveCanvas, connections:draftLinks};
+                prepare();
+            } finally {
+                nodes = liveNodes;
+                canvas = liveCanvas;
+            }
+        },
+        buildLinkMatches:(link,from,to) => link.from === from && link.to === to && link.kind === 'input',
+        addDraftLink:(from,to) => connectInputNode(from,to),
+        appendLinks:links => (canvas.connections ||= []).push(...links),
+        arrangeAtoms:smartArrangeAtoms, arrange:arrangeSmartIdsByConnections,
         undo(){
             if(!undoStack.length) throw Error('没有可撤销的编辑');
             performUndo();

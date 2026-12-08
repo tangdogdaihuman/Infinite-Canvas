@@ -1,3 +1,4 @@
+import asyncio
 import base64
 import io
 import json
@@ -6,7 +7,7 @@ import tempfile
 import unittest
 import zipfile
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import httpx
 from PIL import Image
@@ -131,3 +132,164 @@ class CanvasStorageTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(url, "/api/storage-files/generated/previous.jpg")
         self.assertEqual((await self.client.get(url)).status_code, 200)
+
+    async def assert_asset_additions_survive_overlap(self, slow_batch):
+        library_dir = self.assets / "library"
+        library_dir.mkdir()
+        started, resume = asyncio.Event(), asyncio.Event()
+
+        async def classify(path):
+            if Path(path).stem.endswith("_slow"):
+                started.set()
+                await resume.wait()
+
+        async def add(name, batch=False):
+            destination = {"library_id": "default", "category_id": "characters"}
+            asset = {"url": self.url, "name": name}
+            if batch:
+                return await self.client.post("/api/asset-library/items/batch", json={**destination, "items": [asset]})
+            return await self.client.post("/api/asset-library/items", json={**destination, **asset})
+
+        with (
+            patch.object(main, "DATA_DIR", str(self.assets)),
+            patch.object(main, "ASSET_LIBRARY_DIR", str(library_dir)),
+            patch.object(main, "ASSET_LIBRARY_PATH", str(self.assets / "library.json")),
+            patch.object(main, "classify_asset_image_best_effort", side_effect=classify),
+        ):
+            slow = asyncio.create_task(add("slow", batch=slow_batch))
+            try:
+                await asyncio.wait_for(started.wait(), timeout=2)
+                (await add("fast", batch=not slow_batch)).raise_for_status()
+                renamed = await self.client.patch("/api/asset-library/categories/characters", json={"name": "Renamed"})
+                renamed.raise_for_status()
+            finally:
+                resume.set()
+                (await slow).raise_for_status()
+            library = (await self.client.get("/api/asset-library")).raise_for_status().json()["library"]
+
+        category = next(category for category in library["categories"] if category["id"] == "characters")
+        self.assertEqual(category["name"], "Renamed")
+        self.assertCountEqual([item["name"] for item in category["items"]], ["slow", "fast"])
+        self.assertEqual(len(list(library_dir.iterdir())), 2)
+
+    async def test_single_asset_save_preserves_concurrent_batch_and_category_rename(self):
+        await self.assert_asset_additions_survive_overlap(slow_batch=False)
+
+    async def test_batch_asset_save_preserves_concurrent_single_save_and_category_rename(self):
+        await self.assert_asset_additions_survive_overlap(slow_batch=True)
+
+    def asset_library_overrides(self):
+        library_dir = self.assets / "library"
+        library_dir.mkdir()
+        return patch.multiple(
+            main,
+            DATA_DIR=str(self.assets),
+            ASSET_LIBRARY_DIR=str(library_dir),
+            ASSET_LIBRARY_PATH=str(self.assets / "library.json"),
+            classify_asset_image_best_effort=AsyncMock(return_value=None),
+        )
+
+    async def add_library_asset(self, name):
+        response = await self.client.post(
+            "/api/asset-library/items",
+            json={"library_id": "default", "category_id": "characters", "url": self.url, "name": name},
+        )
+        return response.raise_for_status().json()["item"]
+
+    async def test_asset_classification_preserves_edits_and_does_not_restore_deleted_item(self):
+        started, resume = asyncio.Event(), asyncio.Event()
+        classification = {"summary": "classified"}
+
+        async def classify(path, *_):
+            if Path(path).stem.endswith("_removed"):
+                started.set()
+                await resume.wait()
+            return classification
+
+        with self.asset_library_overrides(), patch.object(main, "classify_image_with_provider", side_effect=classify):
+            removed = await self.add_library_asset("removed")
+            kept = await self.add_library_asset("kept")
+            pending = asyncio.create_task(self.client.post(
+                "/api/asset-library/items/classify", json={"ids": [removed["id"], kept["id"]]},
+            ))
+            try:
+                await asyncio.wait_for(started.wait(), timeout=2)
+                (await self.client.delete(f"/api/asset-library/items/{removed['id']}")).raise_for_status()
+                (await self.client.patch(f"/api/asset-library/items/{kept['id']}", json={"name": "Renamed"})).raise_for_status()
+                added = await self.add_library_asset("new")
+            finally:
+                resume.set()
+                result = (await pending).raise_for_status().json()
+            library = (await self.client.get("/api/asset-library")).raise_for_status().json()["library"]
+
+        self.assertEqual(result["count"], 1)
+        self.assertFalse(result["items"][0]["ok"])
+        self.assertIsNone(main.find_asset_item_in_library(library, removed["id"]))
+        self.assertIsNotNone(main.find_asset_item_in_library(library, added["id"]))
+        saved = main.find_asset_item_in_library(library, kept["id"])
+        self.assertEqual((saved["name"], saved["classification"]), ("Renamed", classification))
+
+    async def test_avatar_registration_preserves_edits_made_during_submission(self):
+        started, resume = asyncio.Event(), asyncio.Event()
+
+        async def submit(*args, **kwargs):
+            started.set()
+            await resume.wait()
+            return "task-new"
+
+        with self.asset_library_overrides(), patch.multiple(
+            main,
+            get_api_provider=lambda provider_id: {"id": provider_id, "protocol": "apimart"},
+            upload_media_for_apimart=AsyncMock(return_value="https://media.example/image.png"),
+            submit_apimart_avatar_asset=submit,
+        ):
+            target = await self.add_library_asset("portrait")
+            item_url = f"/api/asset-library/items/{target['id']}"
+            pending = asyncio.create_task(self.client.post(f"{item_url}/register-avatar", json={"provider_id": "mock"}))
+            try:
+                await asyncio.wait_for(started.wait(), timeout=2)
+                (await self.client.patch(item_url, json={"name": "Renamed"})).raise_for_status()
+                added = await self.add_library_asset("new")
+            finally:
+                resume.set()
+                result = (await pending).raise_for_status().json()
+            library = (await self.client.get("/api/asset-library")).raise_for_status().json()["library"]
+
+        self.assertEqual(result["item"]["name"], "Renamed")
+        self.assertEqual(result["item"]["registrations"]["apimart"]["task_id"], "task-new")
+        self.assertIsNotNone(main.find_asset_item_in_library(library, added["id"]))
+
+    async def test_avatar_status_does_not_overwrite_a_newer_registration(self):
+        started, resume = asyncio.Event(), asyncio.Event()
+
+        async def check(_, task_id):
+            if task_id == "task-old":
+                started.set()
+                await resume.wait()
+            return {"status": "Active", "asset_uri": f"asset://{task_id}"}
+
+        with self.asset_library_overrides(), patch.multiple(
+            main,
+            get_api_provider=lambda provider_id: {"id": provider_id, "protocol": "apimart"},
+            upload_media_for_apimart=AsyncMock(return_value="https://media.example/image.png"),
+            submit_apimart_avatar_asset=AsyncMock(side_effect=["task-old", "task-new"]),
+            check_apimart_avatar_task=check,
+        ):
+            target = await self.add_library_asset("portrait")
+            item_url = f"/api/asset-library/items/{target['id']}"
+            payload = {"provider_id": "mock"}
+            (await self.client.post(f"{item_url}/register-avatar", json=payload)).raise_for_status()
+            pending = asyncio.create_task(self.client.post(f"{item_url}/avatar-status", json=payload))
+            try:
+                await asyncio.wait_for(started.wait(), timeout=2)
+                (await self.client.post(f"{item_url}/register-avatar", json=payload)).raise_for_status()
+                (await self.client.patch(item_url, json={"name": "Renamed"})).raise_for_status()
+            finally:
+                resume.set()
+                stale = (await pending).raise_for_status().json()["item"]
+            current = (await self.client.post(f"{item_url}/avatar-status", json=payload)).raise_for_status().json()["item"]
+
+        self.assertEqual(stale["name"], "Renamed")
+        self.assertEqual(stale["registrations"]["apimart"]["task_id"], "task-new")
+        self.assertEqual(stale["registrations"]["apimart"]["status"], "Processing")
+        self.assertEqual(current["registrations"]["apimart"]["asset_uri"], "asset://task-new")
